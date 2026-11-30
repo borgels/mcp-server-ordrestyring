@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2 (2026-11-30)
+
+- CI and publish workflows check out the code with `persist-credentials: false`,
+  so the GitHub token is not left in the checkout. No change to the server itself.
+
 ## 0.6.1 (2026-11-21)
 
 - Licensor and copyright holder corrected to Borgels Services ApS in `LICENSE`,

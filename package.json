@@ -1,6 +1,6 @@
 {
   "name": "mcp-server-ordrestyring",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Policy-aware MCP server for the Ordrestyring GraphQL API.",
   "type": "module",
   "main": "./dist/transports/stdio.js",
