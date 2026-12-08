@@ -1,4 +1,4 @@
-// The sink check (README, "Threat model"): nothing that leaves a gateway holds a piece of 6 characters of the token.
+// The sink check (docs/security.md, "Threat model"): nothing that leaves a gateway holds a piece of 6 characters of the token.
 // Every output is checked in its final form; the round-7 counterexamples and tokens spliced from real outputs.
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
