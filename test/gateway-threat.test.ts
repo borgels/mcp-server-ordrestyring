@@ -1,4 +1,4 @@
-// The rest of the threat model (README, "Threat model"), through callTool: a token that is a number, a schema
+// The rest of the threat model (docs/security.md, "Threat model"), through callTool: a token that is a number, a schema
 // whose type names are short pieces of the token, an error while reading a successful body, failures reported
 // inside a successful body, and a response too deep to serialise naively. Every result text must still be JSON.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
