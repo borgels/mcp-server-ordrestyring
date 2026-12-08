@@ -103,7 +103,6 @@ Ask the assistant to call `ordrestyring_diagnostics` first to check the token. W
 
 - Every caller acts with the rights of one Ordrestyring API token. Put per-user access control in a gateway in front of the server.
 - The token is read only from the environment, never from tool arguments, is never sent to another host, and is kept out of errors, logs and results.
-- Text from Ordrestyring is treated as data, not as instructions.
 - Cases, customers and time registrations contain personal data, which reaches the language model your client uses.
 
 The security model and threat model are in [docs/security.md](docs/security.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
