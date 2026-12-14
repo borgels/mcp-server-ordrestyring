@@ -316,7 +316,8 @@ export const ORDRESTYRING_CAPABILITIES: OrdrestyringCapability[] = [
   {
     id: 'ordrestyring_find_billable_cases',
     title: 'Find Billable Cases',
-    description: 'Find operational cases that look ready for billing review.',
+    description:
+      'Find the cases ready for billing review, with the billable hours and the sales value of the work not yet invoiced or on a draft, largest amount first.',
     risk: 'read',
     examples: [{ limit: 20, includeReadiness: false }],
     identifierFormats: ['Cursor, optional customer id, optional status id.'],

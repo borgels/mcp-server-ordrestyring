@@ -65,7 +65,7 @@ Gateway tools:
 - `check_connection`
 - `search_cases`
 - `get_case_health`
-- `find_billable_cases`
+- `find_billable_cases` (answer in a fixed form: `outputSchema`)
 - `get_invoice_readiness`
 - `search_customers`, `search_products`, `search_hour_types`
 - `list_case_time_entries`, `list_case_materials`

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0 (2026-12-14)
+
+- `find_billable_cases` answers in a fixed form, and in the gateway it declares
+  that form as `outputSchema` (the data is also the result's
+  `structuredContent`), so a host can show it as a card. The name and the input
+  are unchanged. The answer reads every billable case (hours pending, no
+  invoice sent; up to 1,000 per call, with `nextCursor` for the rest) and the
+  work on them that is neither invoiced nor on an invoice draft, and gives
+  `currency`, `asOf` (today in Denmark), `complete`, `nextCursor`,
+  `totals {caseCount, billableAmount, hoursAmount, materialsAmount, hours}` and
+  `cases[]` with `caseId`, `caseNumber`, `name`, `description`, status,
+  customer, `billableAmount` (sales value of hours and materials), `hours`
+  (billable hours), `lastActivityDate` and `daysSinceActivity`, largest amount
+  first, `limit` of them. Amounts are rounded to two decimals, dates are
+  YYYY-MM-DD, ids are strings, and a missing value is null. `includeReadiness`
+  still adds invoice readiness for the first 10 cases, now under `readiness`.
+  The answer no longer carries the raw query details (`queryField`,
+  `selection`, `argumentsUsed`). Nothing is kept between calls.
+
 ## 0.6.2 (2026-11-30)
 
 - CI and publish workflows check out the code with `persist-credentials: false`,

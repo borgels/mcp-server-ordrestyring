@@ -8,6 +8,7 @@ import {
   type FailureMetadata,
 } from './errors.js';
 import { writeAuditEvent } from './ordrestyring/audit.js';
+import { FIND_BILLABLE_CASES_DESCRIPTION } from './ordrestyring/billable.js';
 import { DEFAULT_BASE_URL, OrdrestyringClient, type OrdrestyringClientOptions } from './ordrestyring/client.js';
 import {
   canonicalToolName,
@@ -70,6 +71,13 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, on the tools whose
+   * answer the server composes itself (find_billable_cases). A successful call returns its data as
+   * `structuredContent` in this form, so a host can list the form and check each answer against it. Absent on the
+   * tools that pass Ordrestyring's records on.
+   */
+  outputSchema?: GatewayJsonObject;
 }
 
 /**
@@ -119,6 +127,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
+  readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -144,6 +154,104 @@ export interface OrdrestyringGatewayOptions
   policy?: InstancePolicy;
 }
 
+/*
+ * The fixed form of find_billable_cases (outputSchema): amounts are numbers rounded to two decimals in the cases'
+ * currency, dates YYYY-MM-DD in Denmark, ids strings, and a value Ordrestyring does not give is null. Checked against
+ * the answers in test/output-schema.test.ts.
+ */
+const outputDate = { type: 'string', pattern: String.raw`^\d{4}-\d{2}-\d{2}$` } satisfies GatewayJsonObject;
+const nullDate = { type: ['string', 'null'], pattern: String.raw`^\d{4}-\d{2}-\d{2}$` } satisfies GatewayJsonObject;
+const nullText = { type: ['string', 'null'] } satisfies GatewayJsonObject;
+const nullAmount = {
+  type: ['number', 'null'],
+  description: 'Rounded to two decimals. Null when not all work on the cases could be read.',
+} satisfies GatewayJsonObject;
+const nullCurrency = { type: ['string', 'null'], pattern: '^[A-Z]{3}$' } satisfies GatewayJsonObject;
+
+const billableCasesOutput = {
+  type: 'object',
+  properties: {
+    currency: { ...nullCurrency, description: 'The currency of every case listed (ISO 4217); null when they differ or none is given.' },
+    asOf: { ...outputDate, description: "Today's date in Denmark." },
+    complete: {
+      type: 'boolean',
+      description: 'False when not every billable case, or not all work on them, could be read in one call; the totals then cover what was read.',
+    },
+    nextCursor: { ...nullText, description: 'Give as cursor to read the cases after the ones read; null when all were read.' },
+    totals: {
+      type: 'object',
+      properties: {
+        caseCount: { type: 'integer', minimum: 0, description: 'Billable cases read, also those past limit.' },
+        billableAmount: { ...nullAmount, description: 'Sales value of the hours and materials not invoiced and not on a draft. Null when the cases are in different currencies or not all work could be read.' },
+        hoursAmount: nullAmount,
+        materialsAmount: nullAmount,
+        hours: { ...nullAmount, description: 'Billable hours not invoiced and not on a draft.' },
+      },
+      required: ['caseCount', 'billableAmount', 'hoursAmount', 'materialsAmount', 'hours'],
+      additionalProperties: false,
+    },
+    cases: {
+      type: 'array',
+      description: 'Largest billable amount first, at most limit cases.',
+      items: {
+        type: 'object',
+        properties: {
+          caseId: { type: 'string' },
+          caseNumber: nullText,
+          name: { ...nullText, description: "The case's title: the project name, or the first line of the description." },
+          description: nullText,
+          status: nullText,
+          statusId: nullText,
+          customerId: nullText,
+          customerNumber: nullText,
+          customerName: nullText,
+          customer: {
+            type: ['object', 'null'],
+            properties: {
+              id: nullText,
+              number: nullText,
+              name: nullText,
+              email: nullText,
+              address: nullText,
+              postalCode: nullText,
+              city: nullText,
+            },
+            required: ['id', 'number', 'name', 'email', 'address', 'postalCode', 'city'],
+            additionalProperties: false,
+          },
+          currency: nullCurrency,
+          billableAmount: nullAmount,
+          hoursAmount: nullAmount,
+          materialsAmount: nullAmount,
+          hours: nullAmount,
+          lastActivityDate: { ...nullDate, description: 'The latest hour or material not yet invoiced.' },
+          daysSinceActivity: { type: ['integer', 'null'], minimum: 0 },
+          createdAt: nullDate,
+          updatedAt: nullDate,
+        },
+        required: [
+          'caseId', 'caseNumber', 'name', 'description', 'status', 'statusId', 'customerId', 'customerNumber',
+          'customerName', 'customer', 'currency', 'billableAmount', 'hoursAmount', 'materialsAmount', 'hours',
+          'lastActivityDate', 'daysSinceActivity', 'createdAt', 'updatedAt',
+        ],
+        additionalProperties: false,
+      },
+    },
+    readiness: {
+      type: ['array', 'null'],
+      description: 'With includeReadiness: invoice readiness of the first cases listed (at most 10); otherwise null.',
+      items: {
+        type: 'object',
+        properties: { caseId: { type: 'string' }, readiness: { type: 'object' } },
+        required: ['caseId', 'readiness'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['currency', 'asOf', 'complete', 'nextCursor', 'totals', 'cases', 'readiness'],
+  additionalProperties: false,
+} satisfies GatewayJsonObject;
+
 const QUERY: GatewayUpstreamOperation = { method: 'POST', path: '/graphql', operation: 'query' };
 const MUTATION: GatewayUpstreamOperation = { method: 'POST', path: '/graphql', operation: 'mutation' };
 
@@ -155,6 +263,7 @@ const GATEWAY_TOOLS: ReadonlyArray<{
   riskLevel: GatewayRiskLevel;
   upstream: readonly GatewayUpstreamOperation[];
   broad?: boolean;
+  outputSchema?: GatewayJsonObject;
 }> = [
   {
     name: 'check_connection',
@@ -180,9 +289,10 @@ const GATEWAY_TOOLS: ReadonlyArray<{
   {
     name: 'find_billable_cases',
     title: 'Find Ordrestyring billable cases',
-    description: 'Find operational cases that look ready for billing review.',
+    description: FIND_BILLABLE_CASES_DESCRIPTION,
     riskLevel: 'read',
     upstream: [QUERY],
+    outputSchema: billableCasesOutput,
   },
   {
     name: 'get_invoice_readiness',
@@ -340,6 +450,7 @@ function definition(tool: (typeof GATEWAY_TOOLS)[number]): GatewayToolDefinition
     riskLevel: tool.riskLevel,
     enabledByDefault: tool.riskLevel === 'read',
     inputSchema: toJsonSchema(registered.inputSchema),
+    ...(tool.outputSchema ? { outputSchema: structuredClone(tool.outputSchema) } : {}),
   };
 }
 
