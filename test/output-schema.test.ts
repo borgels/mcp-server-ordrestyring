@@ -357,7 +357,7 @@ describe('find_billable_cases', () => {
 
   it('turns down a cursor it did not give, rather than start from the top', async () => {
     const own = (value: unknown) => `bc1.${Buffer.from(JSON.stringify(value)).toString('base64url')}`;
-    for (const cursor of ['bc1.not-json', own({ b: null, o: -1, h: [] }), own({ b: null, o: 0 }), own({ b: null, o: 0, h: ['x'] })]) {
+    for (const cursor of ['bc1.not-json', own({ b: null, o: -1, h: [], n: '', x: [] }), own({ b: null, o: 0 }), own({ b: null, o: 0, h: ['x'], n: '', x: [] }), own({ b: null, o: 0, h: [], n: '5.!', x: [] })]) {
       const result = await gateway(upstream(world()).fetchImpl).callTool('find_billable_cases', { cursor });
       expect(result.isError, cursor).toBe(true);
       expect(text(result)).toMatch(/cursor/);
@@ -402,6 +402,50 @@ describe('find_billable_cases', () => {
     expect(last.complete).toBe(false);
     expect(seen).toHaveLength(2000);
     expect(new Set(seen).size).toBe(2000);
+  });
+
+  it('never lists a case twice when the list comes round with shifted pages', async () => {
+    const round = world();
+    round.cases = Array.from({ length: 1100 }, (_, index) => ({ ...round.cases[0], id: 100 + index }));
+    round.hours = [];
+    round.materials = {};
+    // Pages of 200 that wrap round the 1,100 cases, so no page or cursor is ever the same twice before it is too late.
+    const shifted = () =>
+      upstream(round, 200, (name, cursor) => {
+        if (name !== 'OrdrestyringMcpBillableCases') return undefined;
+        const start = cursor ? Number(cursor) : 0;
+        const items = Array.from({ length: 200 }, (_, index) => round.cases[(start + index) % 1100]);
+        return { items, hasMorePages: true, nextCursor: String((start + 200) % 1100) };
+      });
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    let last: Record<string, any> = {};
+    for (let call = 0; call < 12; call += 1) {
+      last = data(await gateway(shifted().fetchImpl).callTool('find_billable_cases', { cursor, limit: 500 }));
+      expectFits(last);
+      seen.push(...last.cases.map((entry: { caseId: string }) => entry.caseId));
+      cursor = last.nextCursor;
+      if (cursor === null) break;
+    }
+    expect(cursor).toBeNull();
+    expect(last.complete).toBe(false);
+    expect(seen).toHaveLength(1100);
+    expect(new Set(seen).size).toBe(1100);
+  });
+
+  it('keeps the cursor short: the cases of earlier batches as runs of numbers', async () => {
+    const many = world();
+    many.cases = Array.from({ length: 1500 }, (_, index) => ({ ...many.cases[0], id: 100 + index }));
+    many.hours = [];
+    many.materials = {};
+    const first = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { limit: 500 }));
+    const second = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { cursor: first.nextCursor, limit: 500 }));
+    const third = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { cursor: second.nextCursor, limit: 500 }));
+    // The cursor to the second batch carries the 1,000 cases of the first as one run.
+    expect(second.nextCursor.length).toBeLessThan(300);
+    expect(third.cases).toHaveLength(500);
+    expect(third.nextCursor).toBeNull();
+    expect(third.complete).toBe(true);
   });
 
   it('goes on from Ordrestyring\'s cursor, not page 1, after the first 1,000', async () => {

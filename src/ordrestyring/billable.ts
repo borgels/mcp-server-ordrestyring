@@ -187,8 +187,8 @@ export async function readBillableCases(
     position.batch,
     MAX_CASES,
     new Set(position.history),
-    // A page of the same cases again is the list come round, also from a cursor not seen before.
-    page => `p:${page.map(entry => idOf(entry?.id) ?? '').join(',')}`,
+    // A case listed in an earlier batch, or met again in this one, is the list come round: it is never listed twice.
+    { of: entry => caseKey(idOf(entry?.id)), known: new Set(position.listed) },
   );
   const cases = uniqueCases(read.items);
 
@@ -286,8 +286,7 @@ export async function readBillableCases(
     end < listed.length
       ? makeCursor({ ...position, offset: end })
       : read.nextCursor !== null
-        ? // The next batch carries every cursor read with so far, so a list that comes round again is caught.
-          makeCursor({ batch: read.nextCursor, offset: 0, history: [...position.history, ...read.used] })
+        ? nextBatch(position, read)
         : null;
 
   return {
@@ -317,9 +316,9 @@ function add(sum: number | null, value: number | null): number | null {
  * when rows were left unread: past maxRows (nextCursor then says where to go on), or when Ordrestyring says there
  * are more pages but gives no new cursor, or a cursor it gave before (in this call or, by `history`, in an earlier
  * one), to read them with (nextCursor is then null: there is no honest place to go on from). `used` holds the
- * fingerprints of the cursors read with, and of each page by `pageKey`: a page met before (the same rows again from
- * a new cursor) also ends the reading as incomplete, without its rows. An answer without a page is an error, never
- * an empty list.
+ * fingerprints of the cursors read with. With `rows`, a row whose key is known (from an earlier call, or met
+ * before in this one) is the list come round: the reading ends as incomplete, with only the rows not met before, and
+ * `keys` holds the keys of the rows read. An answer without a page is an error, never an empty list.
  */
 async function walk<T>(
   client: OrdrestyringClient,
@@ -328,9 +327,10 @@ async function walk<T>(
   cursor: string | null,
   maxRows: number,
   history: ReadonlySet<string>,
-  pageKey?: (items: T[]) => string,
-): Promise<{ items: T[]; complete: boolean; nextCursor: string | null; used: string[] }> {
+  rows?: { of: (item: T) => string | null; known: Set<string> },
+): Promise<{ items: T[]; complete: boolean; nextCursor: string | null; used: string[]; keys: string[] }> {
   const items: T[] = [];
+  const keys: string[] = [];
   const used: string[] = cursor === null ? [] : [fingerprint(cursor)];
   const seen = new Set<string>([...history, ...used]);
   for (;;) {
@@ -343,17 +343,24 @@ async function walk<T>(
     if (!page || typeof page !== 'object' || !Array.isArray(page.items)) {
       throw new Error('Ordrestyring answered without the list this tool reads.');
     }
-    if (pageKey) {
-      const key = fingerprint(pageKey(page.items));
-      if (seen.has(key)) return { items, complete: false, nextCursor: null, used };
-      seen.add(key);
-      used.push(key);
+    let cameRound = false;
+    for (const item of page.items) {
+      const key = rows?.of(item) ?? null;
+      if (key !== null && rows) {
+        if (rows.known.has(key)) {
+          cameRound = true;
+          continue;
+        }
+        rows.known.add(key);
+        keys.push(key);
+      }
+      items.push(item);
     }
-    items.push(...page.items);
-    if (page.hasMorePages !== true) return { items, complete: true, nextCursor: null, used };
+    if (cameRound) return { items, complete: false, nextCursor: null, used, keys };
+    if (page.hasMorePages !== true) return { items, complete: true, nextCursor: null, used, keys };
     const next = typeof page.nextCursor === 'string' && page.nextCursor !== '' ? page.nextCursor : null;
-    if (next === null || seen.has(fingerprint(next))) return { items, complete: false, nextCursor: null, used };
-    if (items.length >= maxRows) return { items, complete: false, nextCursor: next, used };
+    if (next === null || seen.has(fingerprint(next))) return { items, complete: false, nextCursor: null, used, keys };
+    if (items.length >= maxRows) return { items, complete: false, nextCursor: next, used, keys };
     seen.add(fingerprint(next));
     used.push(fingerprint(next));
     cursor = next;
@@ -361,25 +368,75 @@ async function walk<T>(
 }
 
 /**
- * Where a call starts: a batch (Ordrestyring's cursor, or null for the first), a place in its ranked cases, and the
- * fingerprints of the cursors the earlier batches were read with.
+ * Where a call starts: a batch (Ordrestyring's cursor, or null for the first), a place in its ranked cases, the
+ * fingerprints of the cursors the earlier batches were read with, and the keys of the cases they listed.
  */
 interface Position {
   batch: string | null;
   offset: number;
   history: string[];
+  listed: string[];
 }
 
 const CURSOR_PREFIX = 'bc1.';
+/** At most this many cases listed in earlier batches are carried in a cursor; past it the list ends incomplete. */
+export const MAX_LISTED = 50_000;
 
-/** A short fingerprint of one of Ordrestyring's cursors (the cursor itself is not carried twice). */
-function fingerprint(cursor: string): string {
-  return createHash('sha256').update(cursor).digest('base64url').slice(0, 12);
+/** A short fingerprint of a cursor or an id (the value itself is not carried). */
+function fingerprint(value: string): string {
+  return createHash('sha256').update(value).digest('base64url').slice(0, 12);
+}
+
+/** The key a case is known by in a cursor: its number, or the fingerprint of an id that is not a number. */
+function caseKey(id: string | null): string | null {
+  if (id === null) return null;
+  return /^\d{1,15}$/.test(id) ? String(Number(id)) : `f${fingerprint(id)}`;
+}
+
+/** The cursor to the next batch: it carries the cursors and cases so far, so nothing is listed twice. */
+function nextBatch(position: Position, read: { nextCursor: string | null; used: string[]; keys: string[] }): string | null {
+  const listed = [...position.listed, ...read.keys];
+  if (read.nextCursor === null || listed.length > MAX_LISTED) return null;
+  return makeCursor({ batch: read.nextCursor, offset: 0, history: [...position.history, ...read.used], listed });
+}
+
+/** Case numbers as runs: base36 gap from the last run's end, and `~` with the run's length less one. */
+function packNumbers(numbers: number[]): string {
+  const sorted = [...new Set(numbers)].sort((a, b) => a - b);
+  const runs: string[] = [];
+  let last = -1;
+  for (let i = 0; i < sorted.length; ) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j]! + 1) j += 1;
+    const gap = (sorted[i]! - last).toString(36);
+    runs.push(j > i ? `${gap}~${(j - i).toString(36)}` : gap);
+    last = sorted[j]!;
+    i = j + 1;
+  }
+  return runs.join('.');
+}
+
+function unpackNumbers(text: string): number[] | null {
+  if (text === '') return [];
+  const numbers: number[] = [];
+  let last = -1;
+  for (const run of text.split('.')) {
+    const match = /^([0-9a-z]{1,11})(?:~([0-9a-z]{1,4}))?$/.exec(run);
+    if (!match) return null;
+    const start = last + parseInt(match[1]!, 36);
+    const extra = match[2] === undefined ? 0 : parseInt(match[2], 36);
+    if (start <= last || !Number.isSafeInteger(start + extra) || numbers.length + extra >= MAX_LISTED * 2) return null;
+    for (let k = 0; k <= extra; k += 1) numbers.push(start + k);
+    last = start + extra;
+  }
+  return numbers;
 }
 
 /** The cursor this tool gives: the position as base64url JSON, so it can be given back as it is. */
 function makeCursor(position: Position): string {
-  const json = JSON.stringify({ b: position.batch, o: position.offset, h: position.history });
+  const numbers = position.listed.filter(key => !key.startsWith('f')).map(Number);
+  const others = position.listed.filter(key => key.startsWith('f'));
+  const json = JSON.stringify({ b: position.batch, o: position.offset, h: position.history, n: packNumbers(numbers), x: others });
   return CURSOR_PREFIX + Buffer.from(json, 'utf8').toString('base64url');
 }
 
@@ -389,8 +446,8 @@ function makeCursor(position: Position): string {
  * from it, and Ordrestyring answers a cursor it does not know with an error.
  */
 function parseCursor(cursor: string | null): Position {
-  if (cursor === null) return { batch: null, offset: 0, history: [] };
-  if (!cursor.startsWith(CURSOR_PREFIX)) return { batch: cursor, offset: 0, history: [] };
+  if (cursor === null) return { batch: null, offset: 0, history: [], listed: [] };
+  if (!cursor.startsWith(CURSOR_PREFIX)) return { batch: cursor, offset: 0, history: [], listed: [] };
   const invalid = () => new Error('The cursor is not one find_billable_cases gave. Leave it out to start from the top.');
   let parsed: unknown;
   try {
@@ -398,11 +455,19 @@ function parseCursor(cursor: string | null): Position {
   } catch {
     throw invalid();
   }
-  const { b, o, h } = (parsed ?? {}) as { b?: unknown; o?: unknown; h?: unknown };
+  const { b, o, h, n, x } = (parsed ?? {}) as { b?: unknown; o?: unknown; h?: unknown; n?: unknown; x?: unknown };
   const batchOk = b === null || (typeof b === 'string' && b !== '');
-  const historyOk = Array.isArray(h) && h.every(entry => typeof entry === 'string' && /^[\w-]{12}$/.test(entry));
-  if (!batchOk || !historyOk || typeof o !== 'number' || !Number.isSafeInteger(o) || o < 0) throw invalid();
-  return { batch: b as string | null, offset: o, history: h as string[] };
+  const fingerprints = (value: unknown, prefix: string) =>
+    Array.isArray(value) && value.every(entry => typeof entry === 'string' && new RegExp(`^${prefix}[\\w-]{12}$`).test(entry));
+  const numbers = typeof n === 'string' ? unpackNumbers(n) : null;
+  if (!batchOk || !fingerprints(h, '') || !fingerprints(x, 'f') || numbers === null) throw invalid();
+  if (typeof o !== 'number' || !Number.isSafeInteger(o) || o < 0) throw invalid();
+  return {
+    batch: b as string | null,
+    offset: o,
+    history: h as string[],
+    listed: [...numbers.map(String), ...(x as string[])],
+  };
 }
 
 function uniqueCases(raw: RawCase[]): Array<Omit<BillableCase, 'billableAmount' | 'hoursAmount' | 'materialsAmount' | 'hours' | 'lastActivityDate' | 'daysSinceActivity'>> {

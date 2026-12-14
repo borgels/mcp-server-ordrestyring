@@ -15,9 +15,10 @@
   (billable hours), `lastActivityDate` and `daysSinceActivity`, largest amount
   first, `limit` of them. `nextCursor`, given as `cursor`, lists the next
   ones: first the rest of the cases read, then the next 1,000, so every case
-  comes once without anything kept between the calls. The cursor carries
-  fingerprints of the pages and cursors read before, so a list that comes round
-  again ends as `complete: false` instead of giving a case twice. A broken
+  comes once without anything kept between the calls. The cursor carries the
+  cases listed in earlier batches (as runs of case numbers, up to 50,000) and
+  fingerprints of the cursors read with, so a list that comes round again ends
+  as `complete: false` instead of giving a case twice. A broken
   cursor of the tool's own is an error; a cursor from Ordrestyring itself (as
   the tool gave before) still goes on from there. The first page is asked for
   as page 1. In the gateway an answer that redaction would put out of its form

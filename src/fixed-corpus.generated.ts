@@ -606,6 +606,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "Work performed",
   "Writes are blocked unless ORDRESTYRING_ENABLE_WRITES=true.",
   "X-Include-Input-Deprecation",
+  "[\\w-]{12}$",
   "[http] ",
   "[http] 500 ",
   "[invalid URL]",
