@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.0 (2026-12-14)
+
+- `find_billable_cases` answers in a fixed form, and in the gateway it declares
+  that form as `outputSchema` (the data is also the result's
+  `structuredContent`), so a host can show it as a card. The name and the input
+  are unchanged. The answer reads every billable case (hours pending, no
+  invoice sent; up to 1,000 per call) and the
+  work on them that is neither invoiced nor on an invoice draft, and gives
+  `currency`, `asOf` (today in Denmark), `complete`, `nextCursor`,
+  `totals {caseCount, billableAmount, hoursAmount, materialsAmount, hours}` and
+  `cases[]` with `caseId`, `caseNumber`, `name`, `description`, status,
+  customer, `billableAmount` (sales value of hours and materials), `hours`
+  (billable hours), `lastActivityDate` and `daysSinceActivity`, largest amount
+  first, `limit` of them. `nextCursor`, given as `cursor`, lists the next
+  ones: first the rest of the cases read, then the next 1,000, so every case
+  comes once without anything kept between the calls. The cursor carries the
+  cases listed in earlier batches (as runs of case numbers) and
+  fingerprints of the cursors read with, so a list that comes round again ends
+  as `complete: false` instead of giving a case twice. A broken
+  cursor of the tool's own is an error; a cursor from Ordrestyring itself (as
+  the tool gave before) still goes on from there. The first page is asked for
+  as page 1. In the gateway an answer that redaction would put out of its form
+  (a number holding a piece of the key) is withheld as an error. Materials are material lines, other expenses and
+  allowances or charges. An amount a line does not give makes the sum null,
+  never 0, and pages Ordrestyring says exist but gives no new cursor for make
+  the answer `complete: false`. Amounts are rounded to two decimals, dates are
+  YYYY-MM-DD, ids are strings, and a missing value is null. `includeReadiness`
+  still adds invoice readiness for the first 10 cases, now under `readiness`.
+  The MCP server (stdio and HTTP) advertises the same `outputSchema` and gives
+  the answer as `structuredContent` too.
+  The answer no longer carries the raw query details (`queryField`,
+  `selection`, `argumentsUsed`). Nothing is kept between calls.
+
 ## 0.6.2 (2026-11-30)
 
 - CI and publish workflows check out the code with `persist-credentials: false`,

@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { z } from 'zod/v4';
 import {
   failureMetadata,
@@ -8,6 +9,7 @@ import {
   type FailureMetadata,
 } from './errors.js';
 import { writeAuditEvent } from './ordrestyring/audit.js';
+import { BILLABLE_CASES_OUTPUT, FIND_BILLABLE_CASES_DESCRIPTION } from './ordrestyring/billable.js';
 import { DEFAULT_BASE_URL, OrdrestyringClient, type OrdrestyringClientOptions } from './ordrestyring/client.js';
 import {
   canonicalToolName,
@@ -70,6 +72,13 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, on the tools whose
+   * answer the server composes itself (find_billable_cases). A successful call returns its data as
+   * `structuredContent` in this form, so a host can list the form and check each answer against it. Absent on the
+   * tools that pass Ordrestyring's records on.
+   */
+  outputSchema?: GatewayJsonObject;
 }
 
 /**
@@ -119,6 +128,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
+  readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -155,6 +166,7 @@ const GATEWAY_TOOLS: ReadonlyArray<{
   riskLevel: GatewayRiskLevel;
   upstream: readonly GatewayUpstreamOperation[];
   broad?: boolean;
+  outputSchema?: GatewayJsonObject;
 }> = [
   {
     name: 'check_connection',
@@ -180,9 +192,10 @@ const GATEWAY_TOOLS: ReadonlyArray<{
   {
     name: 'find_billable_cases',
     title: 'Find Ordrestyring billable cases',
-    description: 'Find operational cases that look ready for billing review.',
+    description: FIND_BILLABLE_CASES_DESCRIPTION,
     riskLevel: 'read',
     upstream: [QUERY],
+    outputSchema: BILLABLE_CASES_OUTPUT as GatewayJsonObject,
   },
   {
     name: 'get_invoice_readiness',
@@ -340,6 +353,7 @@ function definition(tool: (typeof GATEWAY_TOOLS)[number]): GatewayToolDefinition
     riskLevel: tool.riskLevel,
     enabledByDefault: tool.riskLevel === 'read',
     inputSchema: toJsonSchema(registered.inputSchema),
+    ...(tool.outputSchema ? { outputSchema: structuredClone(tool.outputSchema) } : {}),
   };
 }
 
@@ -361,6 +375,20 @@ export const ordrestyringToolCatalog: readonly GatewayToolCatalogEntry[] = deepF
 );
 
 const GATEWAY_TOOL_NAMES: readonly string[] = GATEWAY_TOOLS.map(tool => `${TOOL_PREFIX}${tool.name}`);
+
+/** A check of each answer against its tool's fixed form (outputSchema), by the tool's registered name. */
+const OUTPUT_CHECKS: ReadonlyMap<string, (data: unknown) => boolean> = new Map(
+  GATEWAY_TOOLS.filter(tool => tool.outputSchema).map(tool => {
+    const check = new AjvJsonSchemaValidator().getValidator(tool.outputSchema as never);
+    return [`${TOOL_PREFIX}${tool.name}`, (data: unknown) => check(data).valid] as const;
+  }),
+);
+
+/**
+ * The text when an answer no longer fits its fixed form after redaction (a number that held a piece of the key is
+ * redacted to text): the answer is withheld rather than given out of form.
+ */
+const OUT_OF_FORM = 'The answer could not be given in its fixed form and is withheld. Try again, or ask with a narrower filter.';
 
 function requiredToken(options: OrdrestyringGatewayOptions | undefined): string {
   const value: unknown = options?.apiToken;
@@ -486,7 +514,11 @@ function buildOrdrestyringGateway(options: OrdrestyringGatewayOptions, apiToken:
         return errorResult(formatUnknownError(`Invalid input for ${short}: ${z.prettifyError(parsed.error)}`));
       }
 
-      return normalizeResult(await tool.handler(parsed.data as Record<string, unknown>), redactor);
+      const result = normalizeResult(await tool.handler(parsed.data as Record<string, unknown>), redactor);
+      // A tool with a fixed form answers in it or not at all: redaction can turn a number into text.
+      const fits = OUTPUT_CHECKS.get(name);
+      if (fits && !result.isError && !fits(result.structuredContent)) return errorResult(OUT_OF_FORM);
+      return result;
     } catch (error) {
       return errorResult(formatUnknownError(error), failureMetadata(error));
     }

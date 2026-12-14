@@ -99,8 +99,13 @@ when the API does not expose a required workflow field.
 - `ordrestyring_list_invoice_drafts` — invoice draft/pipeline records only; no
   send, book, export, or accounting mutation.
 - `ordrestyring_get_case_activity` — case activities and status history.
-- `ordrestyring_find_billable_cases` — find cases that look ready for billing
-  review.
+- `ordrestyring_find_billable_cases` — the cases ready for billing review
+  (hours pending, no invoice sent), each with the billable hours and the sales
+  value of hours and materials that are neither invoiced nor on a draft,
+  largest amount first, and the date work was last registered. Reads every
+  billable case (up to 1,000; `complete` and `nextCursor` say when there are
+  more) and lists `limit` of them. In the gateway the answer has a fixed form
+  (`outputSchema`).
 - `ordrestyring_get_case_work_summary` — combined hours/materials summary for a
   case.
 - `ordrestyring_get_case_health` — case overview, activity, work, documents,

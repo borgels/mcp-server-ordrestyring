@@ -9,6 +9,12 @@ import {
   searchCapabilities,
   WRITE_TOOL_ANNOTATIONS,
 } from '../ordrestyring/capabilities.js';
+import {
+  BILLABLE_CASES_OUTPUT,
+  FIND_BILLABLE_CASES_DESCRIPTION,
+  readBillableCases,
+  type BillableCasesAnswer,
+} from '../ordrestyring/billable.js';
 import type { OrdrestyringClient } from '../ordrestyring/client.js';
 import {
   readDomainCollection,
@@ -39,6 +45,9 @@ const isoDateSchema = z
   .string()
   .trim()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use ISO 8601 date format YYYY-MM-DD.');
+/** find_billable_cases' fixed form as a zod schema for the MCP SDK, built once from the shared JSON Schema. */
+const billableCasesOutput = z.fromJSONSchema(BILLABLE_CASES_OUTPUT as never) as z.ZodObject;
+
 const paginationInputShape = {
   cursor: z.string().trim().min(1).nullable().default(null),
   limit: z.number().int().min(1).max(500).default(20),
@@ -1044,19 +1053,23 @@ export function registerOrdrestyringTools(server: McpServer, client: Ordrestyrin
     'ordrestyring_find_billable_cases',
     {
       title: 'Find Ordrestyring Billable Cases',
-      description: 'Find operational cases that look ready for billing review.',
+      description: FIND_BILLABLE_CASES_DESCRIPTION,
       inputSchema: {
         ...paginationInputShape,
         customerId: z.number().int().positive().optional(),
         statusId: z.number().int().positive().optional(),
         includeReadiness: z.boolean().default(false),
       },
+      // The fixed form of the answer, advertised here as in the gateway; the SDK checks each answer against it.
+      outputSchema: billableCasesOutput,
       annotations: READ_TOOL_ANNOTATIONS,
     },
     async input =>
-      runAuditedTool('ordrestyring_find_billable_cases', input, async () =>
-        jsonToolResult(await findBillableCases(client, input)),
-      ),
+      runAuditedTool('ordrestyring_find_billable_cases', input, async () => {
+        const answer = await findBillableCases(client, input);
+        // The answer as data too; the text holds the same JSON for clients that read text.
+        return { ...jsonToolResult(answer), structuredContent: answer as unknown as Record<string, unknown> };
+      }),
   );
 
   server.registerTool(
@@ -1686,42 +1699,22 @@ async function readCaseWorkSummary(
 async function findBillableCases(
   client: OrdrestyringClient,
   input: CollectionReadInput & { includeReadiness?: boolean },
-): Promise<unknown> {
-  const cases = await readDomainCollection(
-    client,
-    {
-      operationName: 'OrdrestyringMcpFindBillableCases',
-      rootCandidates: ['cases'],
-      preferredScalars: casePreferredScalars,
-      nestedPreferred: caseNestedPreferred,
-      defaultOrderByField: 'updatedAt',
-      searchFields: ['caseNumber', 'description'],
-    },
-    {
-      ...input,
-      hoursPending: true,
-      invoiceSent: false,
-    },
-  );
-
+): Promise<BillableCasesAnswer> {
+  const answer = await readBillableCases(client, input);
   if (!input.includeReadiness) {
-    return cases;
+    return answer;
   }
 
-  const items = extractItems((cases as { result?: unknown }).result).slice(0, Math.min(input.limit ?? 20, 10));
-  const readiness = await Promise.all(
-    items
-      .map(item => (item && typeof item === 'object' ? (item as { id?: unknown }).id : undefined))
-      .filter((id): id is number => typeof id === 'number')
-      .map(async caseId => ({
-        caseId,
-        readiness: await readSection(() => readInvoiceReadiness(client, { ...input, caseId })),
-      })),
-  );
-
+  // Readiness for the largest cases listed, at most 10.
+  const top = answer.cases.slice(0, Math.min(input.limit ?? 20, 10));
   return {
-    cases,
-    readiness,
+    ...answer,
+    readiness: await Promise.all(
+      top.map(async entry => ({
+        caseId: entry.caseId,
+        readiness: await readSection(() => readInvoiceReadiness(client, { ...input, caseId: Number(entry.caseId) })),
+      })),
+    ),
   };
 }
 
