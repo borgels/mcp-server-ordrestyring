@@ -8,6 +8,7 @@ import {
   type GatewayJsonObject,
   type GatewayToolResult,
 } from '../src/gateway.js';
+import { round2 } from '../src/ordrestyring/billable.js';
 import { mockSchema } from './schema-fixture.js';
 
 const TOKEN = 'tenant-a-token-0123456789abcdef';
@@ -111,7 +112,7 @@ interface Sent {
   variables: Record<string, any>;
 }
 
-function upstream(data: World, pageSize = 200) {
+function upstream(data: World, pageSize = 200, override?: (operationName: string, cursor: string | null | undefined) => unknown) {
   const sent: Sent[] = [];
   const page = (rows: unknown[], cursor: string | null | undefined) => {
     const start = cursor ? Number(cursor) : 0;
@@ -127,6 +128,10 @@ function upstream(data: World, pageSize = 200) {
     sent.push({ operationName, variables });
     const cursor = variables.pagination?.cursor as string | null | undefined;
     let result: unknown;
+    const replaced = override?.(operationName, cursor);
+    if (replaced !== undefined) {
+      return json({ data: { result: replaced } });
+    }
     if (query.includes('__schema')) {
       return json({ data: { __schema: mockSchema() } });
     } else if (operationName === 'OrdrestyringMcpBillableCases') {
@@ -255,7 +260,10 @@ describe('find_billable_cases', () => {
         expect(call.variables.filters).toMatchObject({ isInvoiced: false, draft: false });
         return call.variables.type;
       });
-    expect(materialTypes).toEqual(['MATERIAL', 'OTHER_EXPENSE']);
+    expect(materialTypes).toEqual(['MATERIAL', 'OTHER_EXPENSE', 'ALLOWANCE_CHARGE']);
+    // Every page starts with a cursor: null for the first, as Ordrestyring asks, never more than 200 rows.
+    for (const call of api.sent) expect(call.variables.pagination).toMatchObject({ limit: 200 });
+    expect(cases.variables.pagination).toEqual({ limit: 200, cursor: null });
   });
 
   it('gives one currency and the summed amounts when every case has the same currency', async () => {
@@ -298,10 +306,13 @@ describe('find_billable_cases', () => {
     // The work is read in chunks of 100 cases.
     expect(api.sent.filter(call => call.operationName === 'OrdrestyringMcpBillableHours')).toHaveLength(10);
 
-    const rest = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { cursor: answer.nextCursor }));
+    const rest = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { cursor: answer.nextCursor, limit: 500 }));
     expectFits(rest);
     expect(rest.complete).toBe(true);
     expect(rest.totals.caseCount).toBe(100);
+    // The continuation sums exactly the cases after the first 1,000, each once.
+    const ids = rest.cases.map((entry: { caseId: string }) => Number(entry.caseId)).sort((a: number, b: number) => a - b);
+    expect(ids).toEqual(Array.from({ length: 100 }, (_, index) => 1100 + index));
   });
 
   it('leaves the amounts out, not too low, when not all work could be read', async () => {
@@ -315,6 +326,53 @@ describe('find_billable_cases', () => {
     expect(answer.cases.every((entry: { billableAmount: unknown }) => entry.billableAmount === null)).toBe(true);
   });
 
+  it('says complete: false, never true, when Ordrestyring says there are more pages but gives no new cursor', async () => {
+    const noCursor = upstream(world(), 200, name =>
+      name === 'OrdrestyringMcpBillableCases' ? { items: world().cases.slice(0, 1), hasMorePages: true, nextCursor: null } : undefined,
+    );
+    const first = data(await gateway(noCursor.fetchImpl).callTool('find_billable_cases', {}));
+    expectFits(first);
+    expect(first.complete).toBe(false);
+    expect(first.nextCursor).toBeNull();
+
+    // The same cursor again: stop, without counting the cases or their work twice.
+    const loop = upstream(world(), 200, name =>
+      name === 'OrdrestyringMcpBillableCases' ? { items: world().cases.slice(0, 1), hasMorePages: true, nextCursor: 'same' } : undefined,
+    );
+    const second = data(await gateway(loop.fetchImpl).callTool('find_billable_cases', {}));
+    expectFits(second);
+    expect(second.complete).toBe(false);
+    expect(second.totals.caseCount).toBe(1);
+    expect(loop.sent.filter(call => call.operationName === 'OrdrestyringMcpBillableCases')).toHaveLength(2);
+  });
+
+  it('is an error, not an empty list, when the answer has no page', async () => {
+    const api = upstream(world(), 200, name => (name === 'OrdrestyringMcpBillableCases' ? null : undefined));
+    const result = await gateway(api.fetchImpl).callTool('find_billable_cases', {});
+    expect(result.isError).toBe(true);
+  });
+
+  it('gives null, not 0, for an amount a line does not give, and leaves the other cases as they are', async () => {
+    const gaps = world();
+    gaps.hours.push({ startTime: at('2026-12-10'), billableHours: 2, salesPrice: null, case: { id: 11 } });
+    gaps.materials.ALLOWANCE_CHARGE = [{ materialDate: at('2026-11-30'), createdAt: at('2026-11-30'), total: 99.95, case: { id: 12 } }];
+    const answer = data(await gateway(upstream(gaps).fetchImpl).callTool('find_billable_cases', {}));
+    expectFits(answer);
+    const byId = new Map(answer.cases.map((entry: { caseId: string }) => [entry.caseId, entry]));
+    expect(byId.get('11')).toMatchObject({ billableAmount: null, hoursAmount: null, materialsAmount: 2400.5, hours: 12.83 });
+    expect(byId.get('12')).toMatchObject({ billableAmount: 13949.95, materialsAmount: 12849.95, lastActivityDate: '2026-11-30' });
+    expect(answer.totals.billableAmount).toBeNull();
+    expect(answer.totals.hours).toBe(14.83);
+  });
+
+  it('takes only real currency codes', async () => {
+    const odd = world();
+    odd.cases = odd.cases.slice(0, 1).map(entry => ({ ...entry, economy: { currency: { code: 'ZZZ' } } }));
+    const answer = data(await gateway(upstream(odd).fetchImpl).callTool('find_billable_cases', {}));
+    expectFits(answer);
+    expect(answer.cases[0].currency).toBeNull();
+  });
+
   it('adds readiness for the largest cases when asked, still in the form', async () => {
     const answer = data(await gateway(upstream(world()).fetchImpl).callTool('find_billable_cases', { includeReadiness: true, limit: 2 }));
     expectFits(answer);
@@ -326,5 +384,16 @@ describe('find_billable_cases', () => {
     const result = await gateway(fetchImpl).callTool('find_billable_cases', {});
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toBeUndefined();
+  });
+});
+
+describe('rounding', () => {
+  it('rounds half away from zero on the decimal value, also after adding up', () => {
+    expect(round2(10.075)).toBe(10.08);
+    expect(round2(1.005)).toBe(1.01);
+    expect(round2(-10.075)).toBe(-10.08);
+    expect(round2(0.1 + 0.2)).toBe(0.3);
+    expect(round2(4125 + 1833.15)).toBe(5958.15);
+    expect(Object.is(round2(-0.001), 0)).toBe(true);
   });
 });

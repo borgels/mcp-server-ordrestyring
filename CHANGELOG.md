@@ -13,7 +13,10 @@
   `cases[]` with `caseId`, `caseNumber`, `name`, `description`, status,
   customer, `billableAmount` (sales value of hours and materials), `hours`
   (billable hours), `lastActivityDate` and `daysSinceActivity`, largest amount
-  first, `limit` of them. Amounts are rounded to two decimals, dates are
+  first, `limit` of them. Materials are material lines, other expenses and
+  allowances or charges. An amount a line does not give makes the sum null,
+  never 0, and pages Ordrestyring says exist but gives no new cursor for make
+  the answer `complete: false`. Amounts are rounded to two decimals, dates are
   YYYY-MM-DD, ids are strings, and a missing value is null. `includeReadiness`
   still adds invoice readiness for the first 10 cases, now under `readiness`.
   The answer no longer carries the raw query details (`queryField`,

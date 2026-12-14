@@ -164,7 +164,7 @@ const nullDate = { type: ['string', 'null'], pattern: String.raw`^\d{4}-\d{2}-\d
 const nullText = { type: ['string', 'null'] } satisfies GatewayJsonObject;
 const nullAmount = {
   type: ['number', 'null'],
-  description: 'Rounded to two decimals. Null when not all work on the cases could be read.',
+  description: 'Rounded to two decimals. Null when not all work on the cases could be read, or a line gives no value.',
 } satisfies GatewayJsonObject;
 const nullCurrency = { type: ['string', 'null'], pattern: '^[A-Z]{3}$' } satisfies GatewayJsonObject;
 
@@ -177,12 +177,16 @@ const billableCasesOutput = {
       type: 'boolean',
       description: 'False when not every billable case, or not all work on them, could be read in one call; the totals then cover what was read.',
     },
-    nextCursor: { ...nullText, description: 'Give as cursor to read the cases after the ones read; null when all were read.' },
+    nextCursor: {
+      ...nullText,
+      description:
+        'Set when there are more billable cases than one call reads (1,000): give it as cursor to sum the cases after the ones read here. It does not page through cases[]: the cases read but past limit are in the totals; raise limit to list more of them. Null when all were read.',
+    },
     totals: {
       type: 'object',
       properties: {
-        caseCount: { type: 'integer', minimum: 0, description: 'Billable cases read, also those past limit.' },
-        billableAmount: { ...nullAmount, description: 'Sales value of the hours and materials not invoiced and not on a draft. Null when the cases are in different currencies or not all work could be read.' },
+        caseCount: { type: 'integer', minimum: 0, description: 'Billable cases read, also those past limit (cases[] holds the largest limit of them).' },
+        billableAmount: { ...nullAmount, description: 'Sales value of the hours and materials not invoiced and not on a draft. Null when the cases are in different currencies, not all work could be read, or a line gives no amount.' },
         hoursAmount: nullAmount,
         materialsAmount: nullAmount,
         hours: { ...nullAmount, description: 'Billable hours not invoiced and not on a draft.' },
