@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { OrdrestyringClient } from './client.js';
 
 /*
@@ -185,6 +186,9 @@ export async function readBillableCases(
     { filters, orderBy: [{ field: 'updatedAt', direction: 'DESC' }] },
     position.batch,
     MAX_CASES,
+    new Set(position.history),
+    // A page of the same cases again is the list come round, also from a cursor not seen before.
+    page => `p:${page.map(entry => idOf(entry?.id) ?? '').join(',')}`,
   );
   const cases = uniqueCases(read.items);
 
@@ -201,6 +205,7 @@ export async function readBillableCases(
       { filters: { caseIds, isInvoiced: false, isAddedToDraft: false } },
       null,
       MAX_WORK_ROWS - rows,
+      new Set(),
     );
     rows += hours.items.length;
     workComplete &&= hours.complete;
@@ -219,6 +224,7 @@ export async function readBillableCases(
         { type, filters: { caseIds, isInvoiced: false, draft: false } },
         null,
         MAX_WORK_ROWS - rows,
+        new Set(),
       );
       rows += materials.items.length;
       workComplete &&= materials.complete;
@@ -278,9 +284,10 @@ export async function readBillableCases(
   const end = position.offset + limit;
   const nextCursor =
     end < listed.length
-      ? makeCursor({ batch: position.batch, offset: end })
+      ? makeCursor({ ...position, offset: end })
       : read.nextCursor !== null
-        ? makeCursor({ batch: read.nextCursor, offset: 0 })
+        ? // The next batch carries every cursor read with so far, so a list that comes round again is caught.
+          makeCursor({ batch: read.nextCursor, offset: 0, history: [...position.history, ...read.used] })
         : null;
 
   return {
@@ -308,8 +315,11 @@ function add(sum: number | null, value: number | null): number | null {
 /**
  * Every page of a query from `cursor` on (from page 1 without one), until `maxRows` rows are read. complete is false
  * when rows were left unread: past maxRows (nextCursor then says where to go on), or when Ordrestyring says there
- * are more pages but gives no new cursor, or a cursor it gave before, to read them with (nextCursor is then null:
- * there is no honest place to go on from). An answer without a page is an error, never an empty list.
+ * are more pages but gives no new cursor, or a cursor it gave before (in this call or, by `history`, in an earlier
+ * one), to read them with (nextCursor is then null: there is no honest place to go on from). `used` holds the
+ * fingerprints of the cursors read with, and of each page by `pageKey`: a page met before (the same rows again from
+ * a new cursor) also ends the reading as incomplete, without its rows. An answer without a page is an error, never
+ * an empty list.
  */
 async function walk<T>(
   client: OrdrestyringClient,
@@ -317,9 +327,12 @@ async function walk<T>(
   variables: Record<string, unknown>,
   cursor: string | null,
   maxRows: number,
-): Promise<{ items: T[]; complete: boolean; nextCursor: string | null }> {
+  history: ReadonlySet<string>,
+  pageKey?: (items: T[]) => string,
+): Promise<{ items: T[]; complete: boolean; nextCursor: string | null; used: string[] }> {
   const items: T[] = [];
-  const seen = new Set<string>(cursor === null ? [] : [cursor]);
+  const used: string[] = cursor === null ? [] : [fingerprint(cursor)];
+  const seen = new Set<string>([...history, ...used]);
   for (;;) {
     const data = await client.graphql<{ result?: Page<T> | null }>({
       query,
@@ -330,44 +343,66 @@ async function walk<T>(
     if (!page || typeof page !== 'object' || !Array.isArray(page.items)) {
       throw new Error('Ordrestyring answered without the list this tool reads.');
     }
+    if (pageKey) {
+      const key = fingerprint(pageKey(page.items));
+      if (seen.has(key)) return { items, complete: false, nextCursor: null, used };
+      seen.add(key);
+      used.push(key);
+    }
     items.push(...page.items);
-    if (page.hasMorePages !== true) return { items, complete: true, nextCursor: null };
+    if (page.hasMorePages !== true) return { items, complete: true, nextCursor: null, used };
     const next = typeof page.nextCursor === 'string' && page.nextCursor !== '' ? page.nextCursor : null;
-    if (next === null || seen.has(next)) return { items, complete: false, nextCursor: null };
-    if (items.length >= maxRows) return { items, complete: false, nextCursor: next };
-    seen.add(next);
+    if (next === null || seen.has(fingerprint(next))) return { items, complete: false, nextCursor: null, used };
+    if (items.length >= maxRows) return { items, complete: false, nextCursor: next, used };
+    seen.add(fingerprint(next));
+    used.push(fingerprint(next));
     cursor = next;
   }
 }
 
-/** Where a call starts: a batch (Ordrestyring's cursor, or null for the first) and a place in its ranked cases. */
+/**
+ * Where a call starts: a batch (Ordrestyring's cursor, or null for the first), a place in its ranked cases, and the
+ * fingerprints of the cursors the earlier batches were read with.
+ */
 interface Position {
   batch: string | null;
   offset: number;
+  history: string[];
 }
 
 const CURSOR_PREFIX = 'bc1.';
 
-/** The cursor this tool gives: the position as base64url JSON, so it can be given back as it is. */
-function makeCursor(position: Position): string {
-  return CURSOR_PREFIX + Buffer.from(JSON.stringify({ b: position.batch, o: position.offset }), 'utf8').toString('base64url');
+/** A short fingerprint of one of Ordrestyring's cursors (the cursor itself is not carried twice). */
+function fingerprint(cursor: string): string {
+  return createHash('sha256').update(cursor).digest('base64url').slice(0, 12);
 }
 
-/** The position in a cursor this tool gave; any other cursor is an error, never a silent start from the top. */
+/** The cursor this tool gives: the position as base64url JSON, so it can be given back as it is. */
+function makeCursor(position: Position): string {
+  const json = JSON.stringify({ b: position.batch, o: position.offset, h: position.history });
+  return CURSOR_PREFIX + Buffer.from(json, 'utf8').toString('base64url');
+}
+
+/**
+ * The position in a cursor. One this tool gave is read as it is, and a broken one is an error, never a silent start
+ * from the top. Any other cursor is taken as Ordrestyring's own (as the tool gave before 0.7.0): the list goes on
+ * from it, and Ordrestyring answers a cursor it does not know with an error.
+ */
 function parseCursor(cursor: string | null): Position {
-  if (cursor === null) return { batch: null, offset: 0 };
+  if (cursor === null) return { batch: null, offset: 0, history: [] };
+  if (!cursor.startsWith(CURSOR_PREFIX)) return { batch: cursor, offset: 0, history: [] };
   const invalid = () => new Error('The cursor is not one find_billable_cases gave. Leave it out to start from the top.');
-  if (!cursor.startsWith(CURSOR_PREFIX)) throw invalid();
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(cursor.slice(CURSOR_PREFIX.length), 'base64url').toString('utf8'));
   } catch {
     throw invalid();
   }
-  const { b, o } = (parsed ?? {}) as { b?: unknown; o?: unknown };
+  const { b, o, h } = (parsed ?? {}) as { b?: unknown; o?: unknown; h?: unknown };
   const batchOk = b === null || (typeof b === 'string' && b !== '');
-  if (!batchOk || typeof o !== 'number' || !Number.isSafeInteger(o) || o < 0) throw invalid();
-  return { batch: b as string | null, offset: o };
+  const historyOk = Array.isArray(h) && h.every(entry => typeof entry === 'string' && /^[\w-]{12}$/.test(entry));
+  if (!batchOk || !historyOk || typeof o !== 'number' || !Number.isSafeInteger(o) || o < 0) throw invalid();
+  return { batch: b as string | null, offset: o, history: h as string[] };
 }
 
 function uniqueCases(raw: RawCase[]): Array<Omit<BillableCase, 'billableAmount' | 'hoursAmount' | 'materialsAmount' | 'hours' | 'lastActivityDate' | 'daysSinceActivity'>> {

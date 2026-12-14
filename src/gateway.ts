@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { z } from 'zod/v4';
 import {
   failureMetadata,
@@ -375,6 +376,20 @@ export const ordrestyringToolCatalog: readonly GatewayToolCatalogEntry[] = deepF
 
 const GATEWAY_TOOL_NAMES: readonly string[] = GATEWAY_TOOLS.map(tool => `${TOOL_PREFIX}${tool.name}`);
 
+/** A check of each answer against its tool's fixed form (outputSchema), by the tool's registered name. */
+const OUTPUT_CHECKS: ReadonlyMap<string, (data: unknown) => boolean> = new Map(
+  GATEWAY_TOOLS.filter(tool => tool.outputSchema).map(tool => {
+    const check = new AjvJsonSchemaValidator().getValidator(tool.outputSchema as never);
+    return [`${TOOL_PREFIX}${tool.name}`, (data: unknown) => check(data).valid] as const;
+  }),
+);
+
+/**
+ * The text when an answer no longer fits its fixed form after redaction (a number that held a piece of the key is
+ * redacted to text): the answer is withheld rather than given out of form.
+ */
+const OUT_OF_FORM = 'The answer could not be given in its fixed form and is withheld. Try again, or ask with a narrower filter.';
+
 function requiredToken(options: OrdrestyringGatewayOptions | undefined): string {
   const value: unknown = options?.apiToken;
   if (typeof value !== 'string' || value.trim() === '') {
@@ -499,7 +514,11 @@ function buildOrdrestyringGateway(options: OrdrestyringGatewayOptions, apiToken:
         return errorResult(formatUnknownError(`Invalid input for ${short}: ${z.prettifyError(parsed.error)}`));
       }
 
-      return normalizeResult(await tool.handler(parsed.data as Record<string, unknown>), redactor);
+      const result = normalizeResult(await tool.handler(parsed.data as Record<string, unknown>), redactor);
+      // A tool with a fixed form answers in it or not at all: redaction can turn a number into text.
+      const fits = OUTPUT_CHECKS.get(name);
+      if (fits && !result.isError && !fits(result.structuredContent)) return errorResult(OUT_OF_FORM);
+      return result;
     } catch (error) {
       return errorResult(formatUnknownError(error), failureMetadata(error));
     }

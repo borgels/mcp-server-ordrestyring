@@ -356,11 +356,52 @@ describe('find_billable_cases', () => {
   });
 
   it('turns down a cursor it did not give, rather than start from the top', async () => {
-    for (const cursor of ['1000', 'bc1.not-json', `bc1.${Buffer.from(JSON.stringify({ b: null, o: -1 })).toString('base64url')}`]) {
+    const own = (value: unknown) => `bc1.${Buffer.from(JSON.stringify(value)).toString('base64url')}`;
+    for (const cursor of ['bc1.not-json', own({ b: null, o: -1, h: [] }), own({ b: null, o: 0 }), own({ b: null, o: 0, h: ['x'] })]) {
       const result = await gateway(upstream(world()).fetchImpl).callTool('find_billable_cases', { cursor });
       expect(result.isError, cursor).toBe(true);
       expect(text(result)).toMatch(/cursor/);
     }
+  });
+
+  it('takes a cursor from Ordrestyring itself, as the tool gave before, and goes on from it', async () => {
+    const many = world();
+    many.cases = Array.from({ length: 300 }, (_, index) => ({ ...many.cases[0], id: 100 + index }));
+    many.hours = [];
+    many.materials = {};
+    const api = upstream(many);
+    const answer = data(await gateway(api.fetchImpl).callTool('find_billable_cases', { cursor: '200', limit: 500 }));
+    expectFits(answer);
+    expect(answer.totals.caseCount).toBe(100);
+    expect(api.sent.find(call => call.operationName === 'OrdrestyringMcpBillableCases')!.variables.pagination).toEqual({ limit: 200, cursor: '200' });
+  });
+
+  it('stops, without a case twice, when Ordrestyring\'s list comes round again in a later batch', async () => {
+    const round = world();
+    round.cases = Array.from({ length: 2000 }, (_, index) => ({ ...round.cases[0], id: 100 + index }));
+    round.hours = [];
+    round.materials = {};
+    // Pages of 200 whose cursors go round: after the last page, '0' gives the first page again, then '200', ...
+    const cycling = () =>
+      upstream(round, 200, (name, cursor) => {
+        if (name !== 'OrdrestyringMcpBillableCases') return undefined;
+        const start = cursor ? Number(cursor) : 0;
+        return { items: round.cases.slice(start, start + 200), hasMorePages: true, nextCursor: String((start + 200) % 2000) };
+      });
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    let last: Record<string, any> = {};
+    for (let call = 0; call < 10; call += 1) {
+      last = data(await gateway(cycling().fetchImpl).callTool('find_billable_cases', { cursor, limit: 500 }));
+      expectFits(last);
+      seen.push(...last.cases.map((entry: { caseId: string }) => entry.caseId));
+      cursor = last.nextCursor;
+      if (cursor === null) break;
+    }
+    expect(cursor).toBeNull();
+    expect(last.complete).toBe(false);
+    expect(seen).toHaveLength(2000);
+    expect(new Set(seen).size).toBe(2000);
   });
 
   it('goes on from Ordrestyring\'s cursor, not page 1, after the first 1,000', async () => {
@@ -447,6 +488,18 @@ describe('find_billable_cases', () => {
     const result = await gateway(fetchImpl).callTool('find_billable_cases', {});
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toBeUndefined();
+  });
+});
+
+describe('the key never in an answer', () => {
+  it('withholds an answer that redaction would put out of form, rather than give a number as text', async () => {
+    const leaky = world();
+    // 123456 is a piece of the key: as an amount it would be redacted to text.
+    leaky.hours = [{ startTime: at('2026-12-08'), billableHours: 1, salesPrice: 123456, case: { id: 11 } }];
+    const result = await gateway(upstream(leaky).fetchImpl).callTool('find_billable_cases', {});
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/fixed form/);
+    expect(text(result)).not.toMatch(/123456/);
   });
 });
 
