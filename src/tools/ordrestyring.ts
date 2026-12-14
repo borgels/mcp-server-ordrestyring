@@ -9,7 +9,12 @@ import {
   searchCapabilities,
   WRITE_TOOL_ANNOTATIONS,
 } from '../ordrestyring/capabilities.js';
-import { FIND_BILLABLE_CASES_DESCRIPTION, readBillableCases, type BillableCasesAnswer } from '../ordrestyring/billable.js';
+import {
+  BILLABLE_CASES_OUTPUT,
+  FIND_BILLABLE_CASES_DESCRIPTION,
+  readBillableCases,
+  type BillableCasesAnswer,
+} from '../ordrestyring/billable.js';
 import type { OrdrestyringClient } from '../ordrestyring/client.js';
 import {
   readDomainCollection,
@@ -40,6 +45,9 @@ const isoDateSchema = z
   .string()
   .trim()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use ISO 8601 date format YYYY-MM-DD.');
+/** find_billable_cases' fixed form as a zod schema for the MCP SDK, built once from the shared JSON Schema. */
+const billableCasesOutput = z.fromJSONSchema(BILLABLE_CASES_OUTPUT as never) as z.ZodObject;
+
 const paginationInputShape = {
   cursor: z.string().trim().min(1).nullable().default(null),
   limit: z.number().int().min(1).max(500).default(20),
@@ -1052,12 +1060,16 @@ export function registerOrdrestyringTools(server: McpServer, client: Ordrestyrin
         statusId: z.number().int().positive().optional(),
         includeReadiness: z.boolean().default(false),
       },
+      // The fixed form of the answer, advertised here as in the gateway; the SDK checks each answer against it.
+      outputSchema: billableCasesOutput,
       annotations: READ_TOOL_ANNOTATIONS,
     },
     async input =>
-      runAuditedTool('ordrestyring_find_billable_cases', input, async () =>
-        jsonToolResult(await findBillableCases(client, input)),
-      ),
+      runAuditedTool('ordrestyring_find_billable_cases', input, async () => {
+        const answer = await findBillableCases(client, input);
+        // The answer as data too; the text holds the same JSON for clients that read text.
+        return { ...jsonToolResult(answer), structuredContent: answer as unknown as Record<string, unknown> };
+      }),
   );
 
   server.registerTool(

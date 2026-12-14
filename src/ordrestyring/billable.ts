@@ -10,7 +10,10 @@ import type { OrdrestyringClient } from './client.js';
 
 /** Ordrestyring's largest page. */
 const PAGE_SIZE = 200;
-/** At most this many cases are read in one call; past it the answer says complete: false and gives nextCursor. */
+/**
+ * At most this many cases are read in one call (a batch); they are ranked by amount and listed `limit` at a time.
+ * nextCursor goes on through the batch, then to the next batch, so every case is listed once.
+ */
 export const MAX_CASES = 1000;
 /** At most this many hour or material rows are read for the cases in one call; past it the answer is incomplete. */
 export const MAX_WORK_ROWS = 20_000;
@@ -169,16 +172,18 @@ export async function readBillableCases(
   now: Date = new Date(),
 ): Promise<BillableCasesAnswer> {
   const limit = input.limit ?? 20;
+  const position = parseCursor(input.cursor ?? null);
   const filters: Record<string, unknown> = { hoursPending: true, invoiceSent: false };
   if (input.customerId) filters.customers = [input.customerId];
   if (input.statusId) filters.statuses = [input.statusId];
 
-  // The cases, newest change first, up to MAX_CASES.
+  // The batch: the cases from the cursor's place in Ordrestyring's list, newest change first, up to MAX_CASES. A
+  // continuation within a batch reads the same batch again (nothing is kept between calls).
   const read = await walk<RawCase>(
     client,
     CASES_QUERY,
     { filters, orderBy: [{ field: 'updatedAt', direction: 'DESC' }] },
-    input.cursor ?? null,
+    position.batch,
     MAX_CASES,
   );
   const cases = uniqueCases(read.items);
@@ -248,7 +253,8 @@ export async function readBillableCases(
   listed.sort(
     (a, b) =>
       (b.billableAmount ?? -Infinity) - (a.billableAmount ?? -Infinity) ||
-      (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''),
+      (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') ||
+      a.caseId.localeCompare(b.caseId),
   );
 
   const currencies = new Set(listed.map(entry => entry.currency));
@@ -268,11 +274,20 @@ export async function readBillableCases(
   const money = (pick: (entry: BillableCase) => number | null): number | null =>
     currency !== null || listed.length === 0 ? total(pick) : null;
 
+  // The cases after the ones listed: first the rest of this batch, then the next batch from its start.
+  const end = position.offset + limit;
+  const nextCursor =
+    end < listed.length
+      ? makeCursor({ batch: position.batch, offset: end })
+      : read.nextCursor !== null
+        ? makeCursor({ batch: read.nextCursor, offset: 0 })
+        : null;
+
   return {
     currency,
     asOf,
     complete: read.complete && workComplete,
-    nextCursor: read.nextCursor,
+    nextCursor,
     totals: {
       caseCount: listed.length,
       billableAmount: money(entry => entry.billableAmount),
@@ -280,7 +295,7 @@ export async function readBillableCases(
       materialsAmount: money(entry => entry.materialsAmount),
       hours: total(entry => entry.hours),
     },
-    cases: listed.slice(0, limit),
+    cases: listed.slice(position.offset, end),
     readiness: null,
   };
 }
@@ -291,9 +306,10 @@ function add(sum: number | null, value: number | null): number | null {
 }
 
 /**
- * Every page of a query from `cursor` on, until `maxRows` rows are read. complete is false when rows were left
- * unread: past maxRows (nextCursor then says where to go on), or when Ordrestyring says there are more pages but
- * gives no new cursor to read them with. An answer without a page is an error, never an empty list.
+ * Every page of a query from `cursor` on (from page 1 without one), until `maxRows` rows are read. complete is false
+ * when rows were left unread: past maxRows (nextCursor then says where to go on), or when Ordrestyring says there
+ * are more pages but gives no new cursor, or a cursor it gave before, to read them with (nextCursor is then null:
+ * there is no honest place to go on from). An answer without a page is an error, never an empty list.
  */
 async function walk<T>(
   client: OrdrestyringClient,
@@ -307,7 +323,8 @@ async function walk<T>(
   for (;;) {
     const data = await client.graphql<{ result?: Page<T> | null }>({
       query,
-      variables: { ...variables, pagination: { limit: PAGE_SIZE, cursor } },
+      // Ordrestyring asks for a page or a cursor: page 1 to start, then the cursor it gave.
+      variables: { ...variables, pagination: cursor === null ? { limit: PAGE_SIZE, page: 1 } : { limit: PAGE_SIZE, cursor } },
     });
     const page = data?.result;
     if (!page || typeof page !== 'object' || !Array.isArray(page.items)) {
@@ -321,6 +338,36 @@ async function walk<T>(
     seen.add(next);
     cursor = next;
   }
+}
+
+/** Where a call starts: a batch (Ordrestyring's cursor, or null for the first) and a place in its ranked cases. */
+interface Position {
+  batch: string | null;
+  offset: number;
+}
+
+const CURSOR_PREFIX = 'bc1.';
+
+/** The cursor this tool gives: the position as base64url JSON, so it can be given back as it is. */
+function makeCursor(position: Position): string {
+  return CURSOR_PREFIX + Buffer.from(JSON.stringify({ b: position.batch, o: position.offset }), 'utf8').toString('base64url');
+}
+
+/** The position in a cursor this tool gave; any other cursor is an error, never a silent start from the top. */
+function parseCursor(cursor: string | null): Position {
+  if (cursor === null) return { batch: null, offset: 0 };
+  const invalid = () => new Error('The cursor is not one find_billable_cases gave. Leave it out to start from the top.');
+  if (!cursor.startsWith(CURSOR_PREFIX)) throw invalid();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor.slice(CURSOR_PREFIX.length), 'base64url').toString('utf8'));
+  } catch {
+    throw invalid();
+  }
+  const { b, o } = (parsed ?? {}) as { b?: unknown; o?: unknown };
+  const batchOk = b === null || (typeof b === 'string' && b !== '');
+  if (!batchOk || typeof o !== 'number' || !Number.isSafeInteger(o) || o < 0) throw invalid();
+  return { batch: b as string | null, offset: o };
 }
 
 function uniqueCases(raw: RawCase[]): Array<Omit<BillableCase, 'billableAmount' | 'hoursAmount' | 'materialsAmount' | 'hours' | 'lastActivityDate' | 'daysSinceActivity'>> {
@@ -440,4 +487,107 @@ function daysBetween(from: string, to: string): number {
 
 /** The tool's description, shared by the MCP server and the gateway. */
 export const FIND_BILLABLE_CASES_DESCRIPTION =
-  'Find the cases ready for billing review (hours pending, no invoice sent), with the work on each that is neither invoiced nor on an invoice draft: billable hours and the sales value of hours and materials, largest amount first, and when work was last registered. Reads up to 1,000 billable cases per call and lists the largest `limit` of them; the totals cover every case read, and `nextCursor`, given as `cursor`, sums the cases after them. `includeReadiness` adds invoice readiness for the first 10.';
+  'Find the cases ready for billing review (hours pending, no invoice sent), with the work on each that is neither invoiced nor on an invoice draft: billable hours and the sales value of hours and materials (also other expenses and allowances or charges), largest amount first, and when work was last registered. Reads up to 1,000 billable cases per call and lists `limit` of them; the totals cover the cases read. Give `nextCursor` as `cursor` to list the next ones, until it is null: every case comes once while the list does not change between the calls. `complete: false` means not everything could be read. `includeReadiness` adds invoice readiness for the first 10 listed.';
+
+/*
+ * The fixed form of find_billable_cases (outputSchema): amounts are numbers rounded to two decimals in the cases'
+ * currency, dates YYYY-MM-DD in Denmark, ids strings, and a value Ordrestyring does not give is null. Checked against
+ * the answers in test/output-schema.test.ts, over the gateway and over an MCP client.
+ */
+const outputDate = { type: 'string', pattern: String.raw`^\d{4}-\d{2}-\d{2}$` };
+const nullDate = { type: ['string', 'null'], pattern: String.raw`^\d{4}-\d{2}-\d{2}$` };
+const nullText = { type: ['string', 'null'] };
+const nullAmount = {
+  type: ['number', 'null'],
+  description: 'Rounded to two decimals. Null when not all work on the cases could be read, or a line gives no value.',
+};
+const nullCurrency = { type: ['string', 'null'], pattern: '^[A-Z]{3}$' };
+
+/** The fixed form of find_billable_cases (MCP outputSchema), on the MCP server and in the gateway alike. */
+export const BILLABLE_CASES_OUTPUT = {
+  type: 'object',
+  properties: {
+    currency: { ...nullCurrency, description: 'The currency of every case listed (ISO 4217); null when they differ or none is given.' },
+    asOf: { ...outputDate, description: "Today's date in Denmark." },
+    complete: {
+      type: 'boolean',
+      description: 'False when not every billable case, or not all work on the cases read, could be read in this call: more than 1,000 cases (nextCursor goes on to them), or Ordrestyring gave no way on to the rest of a list. The totals cover the cases read.',
+    },
+    nextCursor: {
+      ...nullText,
+      description:
+        'Give it as cursor to list the next cases: first the rest of the cases read (largest amount first), then the next 1,000 billable cases. Every case comes once while the list does not change between the calls. Null when there are no more to list.',
+    },
+    totals: {
+      type: 'object',
+      properties: {
+        caseCount: { type: 'integer', minimum: 0, description: 'Billable cases read in this call (up to 1,000), also those not listed in cases[].' },
+        billableAmount: { ...nullAmount, description: 'Sales value of the hours and materials not invoiced and not on a draft. Null when the cases are in different currencies, not all work could be read, or a line gives no amount.' },
+        hoursAmount: nullAmount,
+        materialsAmount: nullAmount,
+        hours: { ...nullAmount, description: 'Billable hours not invoiced and not on a draft.' },
+      },
+      required: ['caseCount', 'billableAmount', 'hoursAmount', 'materialsAmount', 'hours'],
+      additionalProperties: false,
+    },
+    cases: {
+      type: 'array',
+      description: 'Largest billable amount first, at most limit cases, from the place the cursor gives.',
+      items: {
+        type: 'object',
+        properties: {
+          caseId: { type: 'string' },
+          caseNumber: nullText,
+          name: { ...nullText, description: "The case's title: the project name, or the first line of the description." },
+          description: nullText,
+          status: nullText,
+          statusId: nullText,
+          customerId: nullText,
+          customerNumber: nullText,
+          customerName: nullText,
+          customer: {
+            type: ['object', 'null'],
+            properties: {
+              id: nullText,
+              number: nullText,
+              name: nullText,
+              email: nullText,
+              address: nullText,
+              postalCode: nullText,
+              city: nullText,
+            },
+            required: ['id', 'number', 'name', 'email', 'address', 'postalCode', 'city'],
+            additionalProperties: false,
+          },
+          currency: nullCurrency,
+          billableAmount: nullAmount,
+          hoursAmount: nullAmount,
+          materialsAmount: nullAmount,
+          hours: nullAmount,
+          lastActivityDate: { ...nullDate, description: 'The latest hour or material not yet invoiced.' },
+          daysSinceActivity: { type: ['integer', 'null'], minimum: 0 },
+          createdAt: nullDate,
+          updatedAt: nullDate,
+        },
+        required: [
+          'caseId', 'caseNumber', 'name', 'description', 'status', 'statusId', 'customerId', 'customerNumber',
+          'customerName', 'customer', 'currency', 'billableAmount', 'hoursAmount', 'materialsAmount', 'hours',
+          'lastActivityDate', 'daysSinceActivity', 'createdAt', 'updatedAt',
+        ],
+        additionalProperties: false,
+      },
+    },
+    readiness: {
+      type: ['array', 'null'],
+      description: 'With includeReadiness: invoice readiness of the first cases listed (at most 10); otherwise null.',
+      items: {
+        type: 'object',
+        properties: { caseId: { type: 'string' }, readiness: { type: 'object' } },
+        required: ['caseId', 'readiness'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['currency', 'asOf', 'complete', 'nextCursor', 'totals', 'cases', 'readiness'],
+  additionalProperties: false,
+};

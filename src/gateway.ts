@@ -8,7 +8,7 @@ import {
   type FailureMetadata,
 } from './errors.js';
 import { writeAuditEvent } from './ordrestyring/audit.js';
-import { FIND_BILLABLE_CASES_DESCRIPTION } from './ordrestyring/billable.js';
+import { BILLABLE_CASES_OUTPUT, FIND_BILLABLE_CASES_DESCRIPTION } from './ordrestyring/billable.js';
 import { DEFAULT_BASE_URL, OrdrestyringClient, type OrdrestyringClientOptions } from './ordrestyring/client.js';
 import {
   canonicalToolName,
@@ -154,108 +154,6 @@ export interface OrdrestyringGatewayOptions
   policy?: InstancePolicy;
 }
 
-/*
- * The fixed form of find_billable_cases (outputSchema): amounts are numbers rounded to two decimals in the cases'
- * currency, dates YYYY-MM-DD in Denmark, ids strings, and a value Ordrestyring does not give is null. Checked against
- * the answers in test/output-schema.test.ts.
- */
-const outputDate = { type: 'string', pattern: String.raw`^\d{4}-\d{2}-\d{2}$` } satisfies GatewayJsonObject;
-const nullDate = { type: ['string', 'null'], pattern: String.raw`^\d{4}-\d{2}-\d{2}$` } satisfies GatewayJsonObject;
-const nullText = { type: ['string', 'null'] } satisfies GatewayJsonObject;
-const nullAmount = {
-  type: ['number', 'null'],
-  description: 'Rounded to two decimals. Null when not all work on the cases could be read, or a line gives no value.',
-} satisfies GatewayJsonObject;
-const nullCurrency = { type: ['string', 'null'], pattern: '^[A-Z]{3}$' } satisfies GatewayJsonObject;
-
-const billableCasesOutput = {
-  type: 'object',
-  properties: {
-    currency: { ...nullCurrency, description: 'The currency of every case listed (ISO 4217); null when they differ or none is given.' },
-    asOf: { ...outputDate, description: "Today's date in Denmark." },
-    complete: {
-      type: 'boolean',
-      description: 'False when not every billable case, or not all work on them, could be read in one call; the totals then cover what was read.',
-    },
-    nextCursor: {
-      ...nullText,
-      description:
-        'Set when there are more billable cases than one call reads (1,000): give it as cursor to sum the cases after the ones read here. It does not page through cases[]: the cases read but past limit are in the totals; raise limit to list more of them. Null when all were read.',
-    },
-    totals: {
-      type: 'object',
-      properties: {
-        caseCount: { type: 'integer', minimum: 0, description: 'Billable cases read, also those past limit (cases[] holds the largest limit of them).' },
-        billableAmount: { ...nullAmount, description: 'Sales value of the hours and materials not invoiced and not on a draft. Null when the cases are in different currencies, not all work could be read, or a line gives no amount.' },
-        hoursAmount: nullAmount,
-        materialsAmount: nullAmount,
-        hours: { ...nullAmount, description: 'Billable hours not invoiced and not on a draft.' },
-      },
-      required: ['caseCount', 'billableAmount', 'hoursAmount', 'materialsAmount', 'hours'],
-      additionalProperties: false,
-    },
-    cases: {
-      type: 'array',
-      description: 'Largest billable amount first, at most limit cases.',
-      items: {
-        type: 'object',
-        properties: {
-          caseId: { type: 'string' },
-          caseNumber: nullText,
-          name: { ...nullText, description: "The case's title: the project name, or the first line of the description." },
-          description: nullText,
-          status: nullText,
-          statusId: nullText,
-          customerId: nullText,
-          customerNumber: nullText,
-          customerName: nullText,
-          customer: {
-            type: ['object', 'null'],
-            properties: {
-              id: nullText,
-              number: nullText,
-              name: nullText,
-              email: nullText,
-              address: nullText,
-              postalCode: nullText,
-              city: nullText,
-            },
-            required: ['id', 'number', 'name', 'email', 'address', 'postalCode', 'city'],
-            additionalProperties: false,
-          },
-          currency: nullCurrency,
-          billableAmount: nullAmount,
-          hoursAmount: nullAmount,
-          materialsAmount: nullAmount,
-          hours: nullAmount,
-          lastActivityDate: { ...nullDate, description: 'The latest hour or material not yet invoiced.' },
-          daysSinceActivity: { type: ['integer', 'null'], minimum: 0 },
-          createdAt: nullDate,
-          updatedAt: nullDate,
-        },
-        required: [
-          'caseId', 'caseNumber', 'name', 'description', 'status', 'statusId', 'customerId', 'customerNumber',
-          'customerName', 'customer', 'currency', 'billableAmount', 'hoursAmount', 'materialsAmount', 'hours',
-          'lastActivityDate', 'daysSinceActivity', 'createdAt', 'updatedAt',
-        ],
-        additionalProperties: false,
-      },
-    },
-    readiness: {
-      type: ['array', 'null'],
-      description: 'With includeReadiness: invoice readiness of the first cases listed (at most 10); otherwise null.',
-      items: {
-        type: 'object',
-        properties: { caseId: { type: 'string' }, readiness: { type: 'object' } },
-        required: ['caseId', 'readiness'],
-        additionalProperties: false,
-      },
-    },
-  },
-  required: ['currency', 'asOf', 'complete', 'nextCursor', 'totals', 'cases', 'readiness'],
-  additionalProperties: false,
-} satisfies GatewayJsonObject;
-
 const QUERY: GatewayUpstreamOperation = { method: 'POST', path: '/graphql', operation: 'query' };
 const MUTATION: GatewayUpstreamOperation = { method: 'POST', path: '/graphql', operation: 'mutation' };
 
@@ -296,7 +194,7 @@ const GATEWAY_TOOLS: ReadonlyArray<{
     description: FIND_BILLABLE_CASES_DESCRIPTION,
     riskLevel: 'read',
     upstream: [QUERY],
-    outputSchema: billableCasesOutput,
+    outputSchema: BILLABLE_CASES_OUTPUT as GatewayJsonObject,
   },
   {
     name: 'get_invoice_readiness',

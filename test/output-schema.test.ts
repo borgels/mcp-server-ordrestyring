@@ -8,7 +8,11 @@ import {
   type GatewayJsonObject,
   type GatewayToolResult,
 } from '../src/gateway.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { round2 } from '../src/ordrestyring/billable.js';
+import { OrdrestyringClient } from '../src/ordrestyring/client.js';
+import { createServer } from '../src/server.js';
 import { mockSchema } from './schema-fixture.js';
 
 const TOKEN = 'tenant-a-token-0123456789abcdef';
@@ -109,6 +113,7 @@ function world(): World {
 
 interface Sent {
   operationName: string;
+  query: string;
   variables: Record<string, any>;
 }
 
@@ -125,7 +130,7 @@ function upstream(data: World, pageSize = 200, override?: (operationName: string
     const query = body.query ?? '';
     const operationName = /query\s+(\w+)/.exec(query)?.[1] ?? '';
     const variables = body.variables ?? {};
-    sent.push({ operationName, variables });
+    sent.push({ operationName, query, variables });
     const cursor = variables.pagination?.cursor as string | null | undefined;
     let result: unknown;
     const replaced = override?.(operationName, cursor);
@@ -261,9 +266,20 @@ describe('find_billable_cases', () => {
         return call.variables.type;
       });
     expect(materialTypes).toEqual(['MATERIAL', 'OTHER_EXPENSE', 'ALLOWANCE_CHARGE']);
-    // Every page starts with a cursor: null for the first, as Ordrestyring asks, never more than 200 rows.
-    for (const call of api.sent) expect(call.variables.pagination).toMatchObject({ limit: 200 });
-    expect(cases.variables.pagination).toEqual({ limit: 200, cursor: null });
+    // Ordrestyring asks for a page or a cursor: page 1 to start, never more than 200 rows.
+    for (const call of api.sent) expect(call.variables.pagination).toEqual({ limit: 200, page: 1 });
+
+    // The GraphQL documents: the lists and fields this tool relies on, with the filters as variables.
+    expect(cases.query).toMatch(/cases\(pagination: \$pagination, filters: \$filters, orderBy: \$orderBy\)/);
+    expect(cases.query).toMatch(/hasMorePages\s+nextCursor/);
+    expect(cases.variables.orderBy).toEqual([{ field: 'updatedAt', direction: 'DESC' }]);
+    const hours = api.sent.find(call => call.operationName === 'OrdrestyringMcpBillableHours')!;
+    expect(hours.query).toMatch(/hours\(pagination: \$pagination, filters: \$filters\)/);
+    expect(hours.query).toMatch(/items \{ startTime billableHours salesPrice case \{ id \} \}/);
+    expect(hours.variables.filters.caseIds.sort()).toEqual([11, 12, 13]);
+    const materials = api.sent.find(call => call.operationName === 'OrdrestyringMcpBillableMaterials')!;
+    expect(materials.query).toMatch(/caseMaterials\(pagination: \$pagination, type: \$type, filters: \$filters\)/);
+    expect(materials.query).toMatch(/items \{ materialDate createdAt total case \{ id \} \}/);
   });
 
   it('gives one currency and the summed amounts when every case has the same currency', async () => {
@@ -291,28 +307,75 @@ describe('find_billable_cases', () => {
     expect(cases.variables.filters).toEqual({ hoursPending: true, invoiceSent: false, customers: [5], statuses: [3] });
   });
 
-  it('reads every page, and says complete: false with nextCursor past 1,000 cases', async () => {
+  it('reads every page, and nextCursor lists every case exactly once, past 1,000 too, without anything kept', async () => {
     const many = world();
+    // 1,100 cases, each with its own amount, so the ranking differs from Ordrestyring's order.
     many.cases = Array.from({ length: 1100 }, (_, index) => ({ ...many.cases[0], id: 100 + index }));
-    many.hours = [];
+    many.hours = many.cases.map((entry, index) => ({
+      startTime: at('2026-12-01'),
+      billableHours: 1,
+      salesPrice: (index * 37) % 1100,
+      case: { id: entry.id },
+    }));
     many.materials = {};
     const api = upstream(many);
-    const answer = data(await gateway(api.fetchImpl).callTool('find_billable_cases', {}));
-    expectFits(answer);
-    expect(answer.complete).toBe(false);
-    expect(answer.nextCursor).toBe('1000');
-    expect(answer.totals.caseCount).toBe(1000);
-    expect(answer.cases).toHaveLength(20);
+    const first = data(await gateway(api.fetchImpl).callTool('find_billable_cases', { limit: 300 }));
+    expectFits(first);
+    expect(first.complete).toBe(false);
+    expect(first.totals.caseCount).toBe(1000);
+    expect(first.cases).toHaveLength(300);
+    expect(typeof first.nextCursor).toBe('string');
     // The work is read in chunks of 100 cases.
     expect(api.sent.filter(call => call.operationName === 'OrdrestyringMcpBillableHours')).toHaveLength(10);
 
-    const rest = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { cursor: answer.nextCursor, limit: 500 }));
-    expectFits(rest);
-    expect(rest.complete).toBe(true);
-    expect(rest.totals.caseCount).toBe(100);
-    // The continuation sums exactly the cases after the first 1,000, each once.
-    const ids = rest.cases.map((entry: { caseId: string }) => Number(entry.caseId)).sort((a: number, b: number) => a - b);
-    expect(ids).toEqual(Array.from({ length: 100 }, (_, index) => 1100 + index));
+    // Each call is a new gateway: nothing is kept between the calls, the cursor alone says where to go on.
+    const seen: number[] = [];
+    const amounts: number[] = [];
+    let answer = first;
+    let calls = 1;
+    for (;;) {
+      for (const entry of answer.cases) {
+        seen.push(Number(entry.caseId));
+        amounts.push(entry.billableAmount);
+      }
+      if (answer.nextCursor === null) break;
+      answer = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { cursor: answer.nextCursor, limit: 300 }));
+      expectFits(answer);
+      calls += 1;
+      expect(calls).toBeLessThan(10);
+    }
+    expect(seen).toHaveLength(1100);
+    expect(new Set(seen).size).toBe(1100);
+    expect([...seen].sort((a, b) => a - b)).toEqual(Array.from({ length: 1100 }, (_, index) => 100 + index));
+    // Largest first within each 1,000: the first 1,000 listed are ranked by amount.
+    const firstBatch = amounts.slice(0, 1000);
+    expect(firstBatch).toEqual([...firstBatch].sort((a, b) => b - a));
+    // The last call reads the last 100 cases from Ordrestyring's own cursor, and is complete.
+    expect(answer.complete).toBe(true);
+    expect(answer.totals.caseCount).toBe(100);
+  });
+
+  it('turns down a cursor it did not give, rather than start from the top', async () => {
+    for (const cursor of ['1000', 'bc1.not-json', `bc1.${Buffer.from(JSON.stringify({ b: null, o: -1 })).toString('base64url')}`]) {
+      const result = await gateway(upstream(world()).fetchImpl).callTool('find_billable_cases', { cursor });
+      expect(result.isError, cursor).toBe(true);
+      expect(text(result)).toMatch(/cursor/);
+    }
+  });
+
+  it('goes on from Ordrestyring\'s cursor, not page 1, after the first 1,000', async () => {
+    const many = world();
+    many.cases = Array.from({ length: 1001 }, (_, index) => ({ ...many.cases[0], id: 100 + index }));
+    many.hours = [];
+    many.materials = {};
+    const first = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { limit: 500 }));
+    const second = data(await gateway(upstream(many).fetchImpl).callTool('find_billable_cases', { cursor: first.nextCursor, limit: 500 }));
+    const api = upstream(many);
+    const third = data(await gateway(api.fetchImpl).callTool('find_billable_cases', { cursor: second.nextCursor, limit: 500 }));
+    expect(third.cases.map((entry: { caseId: string }) => entry.caseId)).toEqual(['1100']);
+    expect(third.nextCursor).toBeNull();
+    const pages = api.sent.filter(call => call.operationName === 'OrdrestyringMcpBillableCases');
+    expect(pages.map(call => call.variables.pagination)).toEqual([{ limit: 200, cursor: '1000' }]);
   });
 
   it('leaves the amounts out, not too low, when not all work could be read', async () => {
@@ -387,6 +450,46 @@ describe('find_billable_cases', () => {
   });
 });
 
+describe('dates in Denmark', () => {
+  it('counts the day of work and today in Danish time, around midnight and summer time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    // 00:30 in Denmark on 2026-03-30 (summer time from 2026-03-29), still the 29th in UTC.
+    vi.setSystemTime(new Date('2026-03-29T22:30:00Z'));
+    const late = world();
+    late.cases = late.cases.slice(0, 1);
+    late.materials = {};
+    // 23:30 UTC on 2026-03-28 is 00:30 on the 29th in Denmark (winter time, UTC+1).
+    late.hours = [{ startTime: Date.parse('2026-03-28T23:30:00Z') / 1000, billableHours: 1, salesPrice: 100, case: { id: 11 } }];
+    const answer = data(await gateway(upstream(late).fetchImpl).callTool('find_billable_cases', {}));
+    expectFits(answer);
+    expect(answer.asOf).toBe('2026-03-30');
+    expect(answer.cases[0]).toMatchObject({ lastActivityDate: '2026-03-29', daysSinceActivity: 1 });
+  });
+});
+
+describe('over an MCP client', () => {
+  it('advertises the form and answers with structuredContent on the MCP server too', async () => {
+    const api = upstream(world());
+    const server = createServer({
+      client: new OrdrestyringClient({ apiToken: TOKEN, baseUrl: BASE, fetchImpl: api.fetchImpl, credentialEnv: {} }),
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcp = new Client({ name: 'test', version: '0.0.0' });
+    await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+    const { tools } = await mcp.listTools();
+    expect(tools.filter(tool => tool.outputSchema).map(tool => tool.name)).toEqual(['ordrestyring_find_billable_cases']);
+    const listed = tools.find(tool => tool.name === 'ordrestyring_find_billable_cases')!;
+    expect(listed.outputSchema?.required).toEqual(form().required);
+    const result = await mcp.callTool({ name: 'ordrestyring_find_billable_cases', arguments: { limit: 2 } });
+    expect(result.isError).toBeFalsy();
+    expectFits(result.structuredContent);
+    const answer = result.structuredContent as Record<string, any>;
+    expect(answer.cases.map((entry: { caseId: string }) => entry.caseId)).toEqual(['12', '11']);
+    expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text)).toEqual(answer);
+    await mcp.close();
+  });
+});
+
 describe('rounding', () => {
   it('rounds half away from zero on the decimal value, also after adding up', () => {
     expect(round2(10.075)).toBe(10.08);
@@ -394,6 +497,9 @@ describe('rounding', () => {
     expect(round2(-10.075)).toBe(-10.08);
     expect(round2(0.1 + 0.2)).toBe(0.3);
     expect(round2(4125 + 1833.15)).toBe(5958.15);
+    expect(round2(-1.005)).toBe(-1.01);
+    expect(round2(-0.1 - 0.2)).toBe(-0.3);
+    expect(round2([0.1, 0.2, 0.3, 10.075].reduce((sum, value) => sum + value, 0))).toBe(10.68);
     expect(Object.is(round2(-0.001), 0)).toBe(true);
   });
 });

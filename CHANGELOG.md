@@ -6,19 +6,24 @@
   that form as `outputSchema` (the data is also the result's
   `structuredContent`), so a host can show it as a card. The name and the input
   are unchanged. The answer reads every billable case (hours pending, no
-  invoice sent; up to 1,000 per call, with `nextCursor` for the rest) and the
+  invoice sent; up to 1,000 per call) and the
   work on them that is neither invoiced nor on an invoice draft, and gives
   `currency`, `asOf` (today in Denmark), `complete`, `nextCursor`,
   `totals {caseCount, billableAmount, hoursAmount, materialsAmount, hours}` and
   `cases[]` with `caseId`, `caseNumber`, `name`, `description`, status,
   customer, `billableAmount` (sales value of hours and materials), `hours`
   (billable hours), `lastActivityDate` and `daysSinceActivity`, largest amount
-  first, `limit` of them. Materials are material lines, other expenses and
+  first, `limit` of them. `nextCursor`, given as `cursor`, lists the next
+  ones: first the rest of the cases read, then the next 1,000, so every case
+  comes once without anything kept between the calls; a cursor the tool did not
+  give is an error. The first page is asked for as page 1. Materials are material lines, other expenses and
   allowances or charges. An amount a line does not give makes the sum null,
   never 0, and pages Ordrestyring says exist but gives no new cursor for make
   the answer `complete: false`. Amounts are rounded to two decimals, dates are
   YYYY-MM-DD, ids are strings, and a missing value is null. `includeReadiness`
   still adds invoice readiness for the first 10 cases, now under `readiness`.
+  The MCP server (stdio and HTTP) advertises the same `outputSchema` and gives
+  the answer as `structuredContent` too.
   The answer no longer carries the raw query details (`queryField`,
   `selection`, `argumentsUsed`). Nothing is kept between calls.
 
