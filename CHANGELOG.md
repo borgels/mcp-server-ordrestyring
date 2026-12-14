@@ -16,7 +16,7 @@
   first, `limit` of them. `nextCursor`, given as `cursor`, lists the next
   ones: first the rest of the cases read, then the next 1,000, so every case
   comes once without anything kept between the calls. The cursor carries the
-  cases listed in earlier batches (as runs of case numbers, up to 50,000) and
+  cases listed in earlier batches (as runs of case numbers) and
   fingerprints of the cursors read with, so a list that comes round again ends
   as `complete: false` instead of giving a case twice. A broken
   cursor of the tool's own is an error; a cursor from Ordrestyring itself (as

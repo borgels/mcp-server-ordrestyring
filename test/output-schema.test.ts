@@ -433,6 +433,28 @@ describe('find_billable_cases', () => {
     expect(new Set(seen).size).toBe(1100);
   });
 
+  it('goes on past 50,000 cases with ids far apart, every case once', async () => {
+    const huge = world();
+    huge.cases = Array.from({ length: 51_001 }, (_, index) => ({ ...huge.cases[0], id: 100 + index * 3 }));
+    huge.hours = [];
+    huge.materials = {};
+    let cursor: string | null = null;
+    let count = 0;
+    const ids = new Set<string>();
+    let last: Record<string, any> = {};
+    for (let call = 0; call < 120; call += 1) {
+      last = data(await gateway(upstream(huge).fetchImpl).callTool('find_billable_cases', { cursor, limit: 500 }));
+      for (const entry of last.cases) ids.add(entry.caseId);
+      count += last.cases.length;
+      cursor = last.nextCursor;
+      if (cursor === null) break;
+    }
+    expect(cursor).toBeNull();
+    expect(last.complete).toBe(true);
+    expect(count).toBe(51_001);
+    expect(ids.size).toBe(51_001);
+  }, 120_000);
+
   it('keeps the cursor short: the cases of earlier batches as runs of numbers', async () => {
     const many = world();
     many.cases = Array.from({ length: 1500 }, (_, index) => ({ ...many.cases[0], id: 100 + index }));

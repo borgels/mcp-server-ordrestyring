@@ -188,7 +188,7 @@ export async function readBillableCases(
     MAX_CASES,
     new Set(position.history),
     // A case listed in an earlier batch, or met again in this one, is the list come round: it is never listed twice.
-    { of: entry => caseKey(idOf(entry?.id)), known: new Set(position.listed) },
+    { of: entry => caseKey(idOf(entry?.id)), known: new KnownCases(position.listed) },
   );
   const cases = uniqueCases(read.items);
 
@@ -327,7 +327,7 @@ async function walk<T>(
   cursor: string | null,
   maxRows: number,
   history: ReadonlySet<string>,
-  rows?: { of: (item: T) => string | null; known: Set<string> },
+  rows?: { of: (item: T) => string | null; known: { has(key: string): boolean; add(key: string): void } },
 ): Promise<{ items: T[]; complete: boolean; nextCursor: string | null; used: string[]; keys: string[] }> {
   const items: T[] = [];
   const keys: string[] = [];
@@ -375,13 +375,16 @@ interface Position {
   batch: string | null;
   offset: number;
   history: string[];
-  listed: string[];
+  listed: Listed;
+}
+
+/** The cases listed in earlier batches: runs of case numbers, and fingerprints of ids that are not numbers. */
+interface Listed {
+  runs: Array<[number, number]>;
+  others: string[];
 }
 
 const CURSOR_PREFIX = 'bc1.';
-/** At most this many cases listed in earlier batches are carried in a cursor; past it the list ends incomplete. */
-export const MAX_LISTED = 50_000;
-
 /** A short fingerprint of a cursor or an id (the value itself is not carried). */
 function fingerprint(value: string): string {
   return createHash('sha256').update(value).digest('base64url').slice(0, 12);
@@ -395,48 +398,91 @@ function caseKey(id: string | null): string | null {
 
 /** The cursor to the next batch: it carries the cursors and cases so far, so nothing is listed twice. */
 function nextBatch(position: Position, read: { nextCursor: string | null; used: string[]; keys: string[] }): string | null {
-  const listed = [...position.listed, ...read.keys];
-  if (read.nextCursor === null || listed.length > MAX_LISTED) return null;
-  return makeCursor({ batch: read.nextCursor, offset: 0, history: [...position.history, ...read.used], listed });
+  if (read.nextCursor === null) return null;
+  const listed = new KnownCases(position.listed);
+  for (const key of read.keys) listed.add(key);
+  return makeCursor({ batch: read.nextCursor, offset: 0, history: [...position.history, ...read.used], listed: listed.toListed() });
 }
 
-/** Case numbers as runs: base36 gap from the last run's end, and `~` with the run's length less one. */
-function packNumbers(numbers: number[]): string {
-  const sorted = [...new Set(numbers)].sort((a, b) => a - b);
-  const runs: string[] = [];
-  let last = -1;
-  for (let i = 0; i < sorted.length; ) {
-    let j = i;
-    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j]! + 1) j += 1;
-    const gap = (sorted[i]! - last).toString(36);
-    runs.push(j > i ? `${gap}~${(j - i).toString(36)}` : gap);
-    last = sorted[j]!;
-    i = j + 1;
+/**
+ * The cases known from earlier batches, kept as runs of numbers (never expanded, so a long list stays small), with
+ * the cases met in this call added on.
+ */
+class KnownCases {
+  private readonly runs: Array<[number, number]>;
+  private readonly added = new Set<string>();
+
+  constructor(listed: Listed) {
+    this.runs = listed.runs;
+    for (const other of listed.others) this.added.add(other);
   }
-  return runs.join('.');
+
+  has(key: string): boolean {
+    if (this.added.has(key)) return true;
+    if (key.startsWith('f')) return false;
+    const value = Number(key);
+    let low = 0;
+    let high = this.runs.length - 1;
+    while (low <= high) {
+      const middle = (low + high) >> 1;
+      const [start, end] = this.runs[middle]!;
+      if (value < start) high = middle - 1;
+      else if (value > end) low = middle + 1;
+      else return true;
+    }
+    return false;
+  }
+
+  add(key: string): void {
+    this.added.add(key);
+  }
+
+  /** The runs and the added numbers merged into runs again. */
+  toListed(): Listed {
+    const numbers = [...this.added].filter(key => !key.startsWith('f')).map(Number).sort((a, b) => a - b);
+    const merged: Array<[number, number]> = [];
+    const all = [...this.runs, ...numbers.map(value => [value, value] as [number, number])].sort((a, b) => a[0] - b[0]);
+    for (const [start, end] of all) {
+      const last = merged[merged.length - 1];
+      if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+      else merged.push([start, end]);
+    }
+    return { runs: merged, others: [...this.added].filter(key => key.startsWith('f')) };
+  }
 }
 
-function unpackNumbers(text: string): number[] | null {
+/** Runs of case numbers as text: base36 gap from the last run's end, and `~` with the run's length less one. */
+function packRuns(runs: Array<[number, number]>): string {
+  let last = -1;
+  return runs
+    .map(([start, end]) => {
+      const gap = (start - last).toString(36);
+      last = end;
+      return end > start ? `${gap}~${(end - start).toString(36)}` : gap;
+    })
+    .join('.');
+}
+
+function unpackRuns(text: string): Array<[number, number]> | null {
   if (text === '') return [];
-  const numbers: number[] = [];
+  const runs: Array<[number, number]> = [];
   let last = -1;
   for (const run of text.split('.')) {
-    const match = /^([0-9a-z]{1,11})(?:~([0-9a-z]{1,4}))?$/.exec(run);
+    const match = /^([0-9a-z]{1,11})(?:~([0-9a-z]{1,11}))?$/.exec(run);
     if (!match) return null;
     const start = last + parseInt(match[1]!, 36);
-    const extra = match[2] === undefined ? 0 : parseInt(match[2], 36);
-    if (start <= last || !Number.isSafeInteger(start + extra) || numbers.length + extra >= MAX_LISTED * 2) return null;
-    for (let k = 0; k <= extra; k += 1) numbers.push(start + k);
-    last = start + extra;
+    const end = start + (match[2] === undefined ? 0 : parseInt(match[2], 36));
+    if (start <= last || !Number.isSafeInteger(end)) return null;
+    runs.push([start, end]);
+    last = end;
   }
-  return numbers;
+  return runs;
 }
 
 /** The cursor this tool gives: the position as base64url JSON, so it can be given back as it is. */
 function makeCursor(position: Position): string {
-  const numbers = position.listed.filter(key => !key.startsWith('f')).map(Number);
-  const others = position.listed.filter(key => key.startsWith('f'));
-  const json = JSON.stringify({ b: position.batch, o: position.offset, h: position.history, n: packNumbers(numbers), x: others });
+  const { batch, offset, history, listed } = position;
+  const json = JSON.stringify({ b: batch, o: offset, h: history, n: packRuns(listed.runs), x: listed.others });
   return CURSOR_PREFIX + Buffer.from(json, 'utf8').toString('base64url');
 }
 
@@ -446,8 +492,8 @@ function makeCursor(position: Position): string {
  * from it, and Ordrestyring answers a cursor it does not know with an error.
  */
 function parseCursor(cursor: string | null): Position {
-  if (cursor === null) return { batch: null, offset: 0, history: [], listed: [] };
-  if (!cursor.startsWith(CURSOR_PREFIX)) return { batch: cursor, offset: 0, history: [], listed: [] };
+  if (cursor === null) return { batch: null, offset: 0, history: [], listed: { runs: [], others: [] } };
+  if (!cursor.startsWith(CURSOR_PREFIX)) return { batch: cursor, offset: 0, history: [], listed: { runs: [], others: [] } };
   const invalid = () => new Error('The cursor is not one find_billable_cases gave. Leave it out to start from the top.');
   let parsed: unknown;
   try {
@@ -459,14 +505,14 @@ function parseCursor(cursor: string | null): Position {
   const batchOk = b === null || (typeof b === 'string' && b !== '');
   const fingerprints = (value: unknown, prefix: string) =>
     Array.isArray(value) && value.every(entry => typeof entry === 'string' && new RegExp(`^${prefix}[\\w-]{12}$`).test(entry));
-  const numbers = typeof n === 'string' ? unpackNumbers(n) : null;
-  if (!batchOk || !fingerprints(h, '') || !fingerprints(x, 'f') || numbers === null) throw invalid();
+  const runs = typeof n === 'string' ? unpackRuns(n) : null;
+  if (!batchOk || !fingerprints(h, '') || !fingerprints(x, 'f') || runs === null) throw invalid();
   if (typeof o !== 'number' || !Number.isSafeInteger(o) || o < 0) throw invalid();
   return {
     batch: b as string | null,
     offset: o,
     history: h as string[],
-    listed: [...numbers.map(String), ...(x as string[])],
+    listed: { runs, others: x as string[] },
   };
 }
 
